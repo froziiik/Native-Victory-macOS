@@ -186,7 +186,7 @@ fn start_timer() {
         .name("victory native host".into())
         .spawn(|| {
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_millis(4));
                 let asked = std::time::Instant::now();
                 let mut guard = lock();
                 let got = std::time::Instant::now();
@@ -1072,8 +1072,9 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
 pub(crate) fn mirror(handle: u64) {
+    let view = crate::descriptor::view(handle);
     with_title(|t| {
-        match crate::descriptor::view(handle) {
+        match view {
             // A texture the title placed in its own memory has no resource object: the host
             // makes one the first time a view names it.
             Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {

@@ -2931,7 +2931,7 @@ impl<B: PresentBackend> Title<B> {
         if check {
             self.retire_gpu_epochs();
         }
-        const COLD_HEAP_IDLE: u64 = 256;
+        const COLD_HEAP_IDLE: u64 = 128;
         let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
