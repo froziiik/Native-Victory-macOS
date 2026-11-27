@@ -3109,9 +3109,10 @@ fn cold_retired_heap_shown_texture_is_evicted_under_budget_and_realized_again() 
     crate::descriptor::create_srv(std::ptr::null(), active as _, &srv, start + 32);
     assert!(t.host.mirror(start + 32).unwrap());
 
-    // Advance retired_epoch past `cold`, while `active` is stamped at the newer epoch.
+    // Advance retired_epoch past `cold`, and advance budget.serial past the cold idle gap.
     t.gpu_epoch = 2;
     t.retired_epoch = 2;
+    t.budget.serial = 300;
     t.textures.get_mut(&active).unwrap().last_named_epoch = 2;
     t.textures.get_mut(&cold).unwrap().last_named_epoch = 1;
 
