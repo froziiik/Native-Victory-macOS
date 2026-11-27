@@ -641,6 +641,21 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     (tag == VIEW_TAG && *current == generation).then(|| view.clone())
 }
 
+/// Calls `f` with the current [`View`] of each valid record in `records` under a single lock of `VIEWS`.
+pub(crate) fn with_views(records: &[[u32; 3]], mut f: impl FnMut(&View)) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    for &[tag, i, generation] in records {
+        if tag != VIEW_TAG {
+            continue;
+        }
+        if let Some((view, current)) = views.list.get(i as usize)
+            && *current == generation
+        {
+            f(view);
+        }
+    }
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
