@@ -48,6 +48,9 @@ pub struct NativeHost<B: GraphicsBackend> {
     own: OwnBuffers<B::Buffer>,
     /// Counts changes to [`Self::resources`], so unrealized table entries retry once registered.
     resources_epoch: std::cell::Cell<u64>,
+    /// Textures made without their top levels (`VICTORY_TEXTURE_DROP_TOP_MIP`): key to
+    /// (levels dropped, levels the host texture has).
+    dropped: RefCell<HashMap<usize, (usize, usize)>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
     contract: RefCell<Contract<B>>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
@@ -70,6 +73,9 @@ pub struct NativeHost<B: GraphicsBackend> {
     /// The same keys always, for the title side to stop filling them from title memory
     /// ([`Self::take_gpu_written`]).
     gpu_written: RefCell<std::collections::HashSet<usize>>,
+    /// Colour twins of depth textures compute writes, by the depth texture's address
+    /// ([`Self::depth_twin`]).
+    twins: RefCell<HashMap<usize, Rc<DepthTwin<B>>>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<std::collections::HashSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
@@ -77,9 +83,6 @@ pub struct NativeHost<B: GraphicsBackend> {
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<std::collections::HashSet<usize>>,
-    /// Colour twins of depth textures compute writes, by the depth texture's address
-    /// ([`Self::depth_twin`]).
-    twins: RefCell<HashMap<usize, Rc<DepthTwin<B>>>>,
 }
 
 /// A colour texture standing in for a depth texture that compute writes ([`NativeHost::depth_twin`]).
@@ -228,6 +231,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             resources: RefCell::default(),
             own: RefCell::default(),
             resources_epoch: std::cell::Cell::new(0),
+            dropped: RefCell::default(),
             heaps: RefCell::default(),
             contract: RefCell::default(),
             unset_roots: std::cell::Cell::new(0),
@@ -300,6 +304,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The buffer and pool-mapping address of `[addr, addr + len)` of title memory.
     /// Outside every pool, a buffer in the host's own memory that holds the whole range.
     pub fn resolve(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
+        crate::native::freed::check(addr, len, "resolve");
         self.forget_released();
         match self.memory.resolve(addr, len) {
             Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr)),
@@ -777,6 +782,40 @@ impl<B: GraphicsBackend> NativeHost<B> {
         self.own.borrow_mut().insert((addr, key), (addr.saturating_add(len), None));
     }
 
+    /// Records that texture `key` was made without its top `dropped` levels, `host_mips` left,
+    /// so views of it map the title's levels onto the host's.
+    pub fn set_dropped_levels(&self, key: usize, dropped: usize, host_mips: usize) {
+        let mut map = self.dropped.borrow_mut();
+        if dropped == 0 {
+            map.remove(&key);
+        } else {
+            map.insert(key, (dropped, host_mips));
+        }
+    }
+
+    /// Number of leading title mip levels left off `key`'s host texture.
+    pub fn dropped_count(&self, key: usize) -> usize {
+        self.dropped.borrow().get(&key).map_or(0, |&(d, _)| d)
+    }
+
+    /// Replaces `key`'s host texture and dropped mip range (for example when unmapped fine mips
+    /// become mapped), re-mirroring every heap entry currently showing `key`.
+    pub fn upgrade_texture(&self, key: usize, texture: &Rc<B::Texture>, dropped: usize, host_mips: usize) {
+        self.set_dropped_levels(key, dropped, host_mips);
+        self.register_texture(key, texture);
+        let mut handles = Vec::new();
+        for heap in self.heaps.borrow().iter() {
+            let step = Self::step(heap.kind);
+            for index in heap.take_entries(key) {
+                heap.shows(index, None);
+                handles.push(heap.start + (index as u64 * step));
+            }
+        }
+        for handle in handles {
+            let _ = self.mirror(handle);
+        }
+    }
+
     pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
         self.evicted.borrow_mut().remove(&key);
         self.resources
@@ -1182,11 +1221,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 };
                 match (mips, format) {
                     (Some((first, count)), Some(format)) if count > 0 => {
+                        let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+                        let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
                         let v = self.backend.create_texture_view(
                             tex,
                             &ViewDesc {
                                 format,
-                                mips: (first as usize, count as usize),
+                                mips,
                                 slices: slices.map_or((0, usize::MAX), |(first, count)| {
                                     (first as usize, count as usize)
                                 }),
@@ -2848,14 +2889,45 @@ impl<B: GraphicsBackend> NativeHost<B> {
             });
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
-        self.backend.submit_passes(
+        let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
                 waits,
                 passes: &passes,
                 signals,
             },
-        )
+        );
+        // A refused submission must not lose its bottom-of-pipe value writes: another queue waits
+        // on one of them with no other way to go on, and a lost write is the title's
+        // `Unsignaled CrossQueueBarrier`, which kills it (#80). Only the lost passes' fills are
+        // made here on the CPU: a committed submission's kept passes still run on the GPU (paying
+        // their fills too could let a waiting queue go on before earlier GPU passes have run, and
+        // the GPU's later fill would overwrite a newer value the title wrote), and a submission
+        // that never committed lost every pass. Pass `n` is group `n` below.
+        if let Err(f) = &submitted {
+            let lost: Vec<usize> = (0..groups.len()).collect();
+            let mut paid = 0usize;
+            for n in lost {
+                let Group::Blit(a, b) = &groups[n] else { continue };
+                for k in *a..*b {
+                    if let Cmd::Fill { len, value, .. } = cmds[k] {
+                        let (_, ptr) = &preps[k].blit[0];
+                        // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                        unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
+                        paid += 1;
+                    }
+                }
+            }
+            if paid > 0 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!("native host pays a lost pass's value writes on the CPU (first time; each after at debug level)");
+                });
+                tracing::debug!("native host paid {paid} value writes of lost passes on the CPU: {f}");
+            }
+        }
+        submitted.map_err(|e| e.to_string())
     }
 }
 

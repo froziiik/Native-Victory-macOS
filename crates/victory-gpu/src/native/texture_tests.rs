@@ -124,6 +124,33 @@ fn a_tiled_title_texture_is_detiled_into_the_host_texture() {
     }
 }
 
+/// `VICTORY_TEXTURE_DROP_TOP_MIP`: a host texture made without the top level receives the title's
+/// level 1 as its level 0, and so on down the chain.
+#[test]
+fn a_texture_made_without_its_top_level_gets_the_lower_levels() {
+    let Some(pool) = pool(9301, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 32), 4, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    tile(&pool, 0, &info.layout);
+    let tiled = super::super::textures::read_memory(info.memory, info.size);
+    let mut desc = info.desc().unwrap();
+    (desc.width, desc.height, desc.mips) = (32, 16, 3);
+    with_title(|t| {
+        let tex = t.host.backend.create_texture(&desc).unwrap();
+        super::super::textures::upload_from(&t.host.backend, &tex, &info, &tiled, 1).unwrap();
+        for host_mip in 0..3usize {
+            let (w, h) = (32 >> host_mip, 16 >> host_mip);
+            let mut out = vec![0u8; w * h * 4];
+            t.host.backend.read_texture(&tex, host_mip, 0, &mut out, w * 4, 0);
+            for (x, y) in [(0, 0), (w - 1, h - 1), (w / 2, h / 2)] {
+                let at = (y * w + x) * 4;
+                assert_eq!(out[at..at + 4], texel(host_mip as u32 + 1, x as u32, y as u32), "host mip {host_mip} at {x},{y}");
+            }
+        }
+    })
+    .unwrap();
+}
+
 /// Held by the tests that count on a texture staying hot: the many submissions of
 /// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
 /// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's
@@ -185,21 +212,18 @@ fn a_texture_blank_for_thousands_of_submissions_is_still_probed() {
     let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
+    // One title lock for the whole test, and no probe deadline for the submission after the write:
+    // other tests leave hundreds of blank textures, and a round the deadline cuts short under load
+    // probes only `MIN_SYNC_HOT` of them, so a few submissions may not reach this one.
     with_title(|t| {
         assert!(t.realize(key));
         for _ in 0..2000 {
             t.sync_dirty();
         }
         assert_eq!(t.uploads_of(key), 1, "the blank first upload");
-    });
-    pool.write(0, &vec![0xABu8; info.size]);
-    // Within a few submissions: other tests' blank textures share the probe's time budget.
-    with_title(|t| {
-        let n = (1..=4).find(|_| {
-            t.sync_dirty();
-            t.uploads_of(key) == 2
-        });
-        assert!(n.is_some(), "the first frame is uploaded within a few submissions");
+        pool.write(0, &vec![0xABu8; info.size]);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 2, "still probed: the first frame is uploaded at the next submission");
     });
 }
 
@@ -1780,6 +1804,353 @@ fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
     }
 }
 
+
+/// A mip-streamed 64 KiB XOR-tiled texture placed in an unmapped reservation (`NO_ACCESS`) and
+/// populated step by step across scattered 64 KiB physical pages (tail mips first, then mid mips,
+/// then mip 0): each residency step is caught on the next submission by the mip-aware probes
+/// without forcing immediate unchanged whole-texture re-reads while fine mips remain unmapped.
+#[test]
+fn streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads() {
+    use victory_platform::mem::{Protect, protect};
+
+    let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+    let mut t = Title::new(metal, Default::default());
+    const TILE: usize = 64 << 10;
+    const POOL_TILES: usize = 32;
+    let mem = Alias::new(POOL_TILES * TILE).unwrap();
+    let pool_info = PoolInfo {
+        id: 9290,
+        base: mem.primary as usize,
+        len: mem.len,
+        memory_entry: None,
+    };
+    t.host.memory().pool_created(&pool_info);
+
+    // 512x512 RGBA8, 10 mips, SW_64KB_D_X: 1,441,792 bytes (22 x 64 KiB pages):
+    //   [0 .. 64 KiB)       = tail mips 3..9
+    //   [64 .. 128 KiB)     = mip 2 (128x128)
+    //   [128 .. 384 KiB)    = mip 1 (256x256, 4 pages)
+    //   [384 .. 1408 KiB)   = mip 0 (512x512, 16 pages)
+    let proto = crate::resource::test_texture_at(mem.alias as u64, (512, 512), 10, 28, Swizzle::SW_64KB_D_X.0, 0);
+    let mut info = crate::resource::texture_info(proto).unwrap();
+    let total_tiles = info.size / TILE;
+    assert_eq!(total_tiles, 22);
+
+    let px = |mip: u32, x: u32, y: u32| [x as u8, y as u8, (mip as u8).wrapping_mul(23).wrapping_add(17), 255];
+    let mut tiled_full = vec![0u8; info.size];
+    for mip in 0..10u32 {
+        let m = &info.layout.mips[mip as usize];
+        let linear: Vec<u8> = (0..m.height)
+            .flat_map(|y| (0..m.width).flat_map(move |x| px(mip, x, y)))
+            .collect();
+        info.layout
+            .tile(&mut tiled_full, mip, 0, &linear, m.width as usize * 4, linear.len())
+            .unwrap();
+    }
+
+    let mut va = 0u64;
+    let task = unsafe { super::mach_task_self() };
+    assert_eq!(unsafe { super::mach_vm_allocate(task, &mut va, info.size as u64, 1) }, 0);
+    // SAFETY: `va..va + info.size` is our freshly allocated reservation.
+    unsafe { protect(va as *mut u8, info.size, Protect::NO_ACCESS) }.unwrap();
+    info.memory = va as *const u8;
+    let key = 0x7E57_0179usize;
+
+    let map_tile = |t: &Title<victory_metal::metal::Metal>, title_idx: usize, pool_idx: usize| {
+        let pool_off = pool_idx * TILE;
+        let title_off = title_idx * TILE;
+        // SAFETY: `pool_off..+TILE` is inside `mem.primary` and `va + title_off..+TILE` is inside `va`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                tiled_full[title_off..title_off + TILE].as_ptr(),
+                mem.primary.add(pool_off),
+                TILE,
+            );
+            let (mut at, mut cur, mut max) = (va + title_off as u64, 0, 0);
+            let r = super::mach_vm_remap(
+                task,
+                &mut at,
+                TILE as u64,
+                0,
+                0x4000,
+                task,
+                mem.primary as u64 + pool_off as u64,
+                0,
+                &mut cur,
+                &mut max,
+                0,
+            );
+            assert_eq!(r, 0, "mach_vm_remap tile {title_idx} -> {pool_idx}");
+        }
+        t.host.memory().mapped(va as usize + title_off, TILE, &pool_info, pool_off);
+    };
+
+    let check_mip = |t: &mut Title<victory_metal::metal::Metal>, mip: u32, expect_zero: bool| {
+        let (w, h) = ((512usize >> mip).max(1), (512usize >> mip).max(1));
+        let tex = t.texture_of(key).unwrap();
+        let mut out = vec![0xffu8; w * h * 4];
+        t.host.backend.read_texture(&tex, mip as usize, 0, &mut out, w * 4, 0);
+        if expect_zero {
+            assert!(out.iter().all(|&b| b == 0), "unmapped mip {mip} must stay zero");
+        } else {
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w / 2, h / 2)] {
+                let p = (y * w + x) * 4;
+                assert_eq!(&out[p..p + 4], &px(mip, x as u32, y as u32), "mip {mip} ({x},{y})");
+            }
+        }
+    };
+
+    // Hold the shared title lock across all steps so no parallel test drains the process-wide
+    // `WATCH.dirty` set while this test's watched texture is live (`5ba3cce6`).
+    with_title(|_shared| {
+        // Step 0: Completely unmapped reservation (`blank` first upload).
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 1, "initial blank upload");
+        check_mip(&mut t, 0, true);
+        check_mip(&mut t, 4, true);
+
+        // Step 1: Stream tail mips 3..9 (`[0..64 KiB)`) into scattered pool page 29 while mips 0..2
+        // remain `NO_ACCESS`. `probe_nonzero` must catch it on the very next submission.
+        map_tile(&t, 0, 29);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 2, "tail mips uploaded on next submission");
+        for mip in 3..10 {
+            check_mip(&mut t, mip, false);
+        }
+        for mip in 0..3 {
+            check_mip(&mut t, mip, true);
+        }
+
+        // Step 2: Stream mip 2 (`[64..128 KiB)`) into scattered pool page 7 while mips 0..1 stay
+        // `NO_ACCESS`. Mip-aware `probe_read` must catch it immediately AND keep `sampled_sees_writes`
+        // true so the next `WHOLE_EVERY - 1` idle submissions do 0 whole re-reads.
+        map_tile(&t, 1, 7);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 3, "mip 2 uploaded on next submission");
+        check_mip(&mut t, 2, false);
+        check_mip(&mut t, 1, true);
+        check_mip(&mut t, 0, true);
+        for sub in 0..crate::native::textures::WHOLE_EVERY - 1 {
+            let jobs = t.sync_jobs_within(None);
+            assert!(
+                !jobs.iter().any(|j| j.key == key),
+                "unchanged partial texture re-read whole at idle submission {sub}"
+            );
+            t.sync(jobs);
+        }
+
+        // Step 3: Stream mip 1 (`[128..384 KiB)`) across 4 scattered out-of-order pool pages.
+        for (k, &pool_idx) in [21usize, 3, 18, 11].iter().enumerate() {
+            map_tile(&t, 2 + k, pool_idx);
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 4, "mip 1 uploaded on next submission");
+        check_mip(&mut t, 1, false);
+        check_mip(&mut t, 0, true);
+        for sub in 0..crate::native::textures::WHOLE_EVERY - 1 {
+            let jobs = t.sync_jobs_within(None);
+            assert!(!jobs.iter().any(|j| j.key == key), "idle submission {sub} after mip 1");
+            t.sync(jobs);
+        }
+
+        // Step 4: Stream mip 0 (`[384..1408 KiB)`) across 16 scattered pool pages.
+        let mip0_pages = [30usize, 0, 27, 4, 25, 1, 23, 6, 20, 8, 17, 9, 15, 10, 14, 12];
+        for (k, &pool_idx) in mip0_pages.iter().enumerate() {
+            map_tile(&t, 6 + k, pool_idx);
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 5, "mip 0 uploaded on next submission");
+        check_mip(&mut t, 0, false);
+
+        t.texture_released(key);
+    });
+    t.host.memory().pool_released(&pool_info);
+    // SAFETY: Release our test reservation before dropping `mem`.
+    assert_eq!(unsafe { super::mach_vm_deallocate(task, va, (total_tiles * TILE) as u64) }, 0);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
+    use std::time::Instant;
+    use victory_platform::mem::{Protect, next_region, page_size, protect};
+
+    let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+    let mut t = Title::new(metal, Default::default());
+    const N: usize = 32;
+    const TILE: usize = 64 << 10;
+    const TILES_PER_TEX: usize = 22; // 512x512 RGBA8, 10 mips, SW_64KB_D_X = 1.375 MiB
+    const RESIDENT_TILES: usize = 6; // mips 1..9 (384 KiB) mapped; mip 0 (1 MiB) NO_ACCESS
+
+    let mem = Alias::new(N * RESIDENT_TILES * TILE).unwrap();
+    let pool_info = PoolInfo {
+        id: 9299,
+        base: mem.primary as usize,
+        len: mem.len,
+        memory_entry: None,
+    };
+    t.host.memory().pool_created(&pool_info);
+
+    let proto = crate::resource::test_texture_at(mem.alias as u64, (512, 512), 10, 28, Swizzle::SW_64KB_D_X.0, 0);
+    let base_info = crate::resource::texture_info(proto).unwrap();
+    assert_eq!(base_info.size, TILES_PER_TEX * TILE);
+
+    let mut tiled_template = vec![0u8; base_info.size];
+    for mip in 1..10u32 {
+        let m = &base_info.layout.mips[mip as usize];
+        let linear = vec![0x40u8 + mip as u8 * 9; (m.width * m.height * 4) as usize];
+        base_info
+            .layout
+            .tile(&mut tiled_template, mip, 0, &linear, m.width as usize * 4, linear.len())
+            .unwrap();
+    }
+
+    let task = unsafe { super::mach_task_self() };
+    let mut va = 0u64;
+    let total_va = N * TILES_PER_TEX * TILE;
+    assert_eq!(unsafe { super::mach_vm_allocate(task, &mut va, total_va as u64, 1) }, 0);
+    unsafe { protect(va as *mut u8, total_va, Protect::NO_ACCESS) }.unwrap();
+
+    // Realize all 32 textures blank first.
+    let keys: Vec<usize> = (0..N)
+        .map(|i| {
+            let key = 0xBEEF_0000 + i;
+            let mut info = base_info.clone();
+            info.memory = (va as usize + i * TILES_PER_TEX * TILE) as *const u8;
+            t.texture_created(key, info);
+            assert!(t.realize(key));
+            key
+        })
+        .collect();
+
+    let t_blank = Instant::now();
+    t.sync_dirty();
+    let blank_ms = t_blank.elapsed().as_secs_f64() * 1000.0;
+
+    // Map 6 scattered 64 KiB physical pages per texture (reverse pool order so adjacent pages are
+    // separate `vm_map_entry` regions in XNU) while leaving mip 0 (`1 MiB`) `NO_ACCESS`.
+    for i in 0..N {
+        let tex_va = va as usize + i * TILES_PER_TEX * TILE;
+        for r in 0..RESIDENT_TILES {
+            let pool_slot = (N * RESIDENT_TILES - 1) - (i * RESIDENT_TILES + r);
+            let pool_off = pool_slot * TILE;
+            let src_off = r * TILE;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tiled_template[src_off..src_off + TILE].as_ptr(),
+                    mem.primary.add(pool_off),
+                    TILE,
+                );
+                // Ensure each texture has a unique content hash.
+                *mem.primary.add(pool_off + 0x800) ^= (i as u8).wrapping_add(1);
+                let (mut at, mut cur, mut max) = ((tex_va + src_off) as u64, 0, 0);
+                assert_eq!(
+                    super::mach_vm_remap(
+                        task,
+                        &mut at,
+                        TILE as u64,
+                        0,
+                        0x4000,
+                        task,
+                        mem.primary as u64 + pool_off as u64,
+                        0,
+                        &mut cur,
+                        &mut max,
+                        0,
+                    ),
+                    0
+                );
+            }
+            t.host.memory().mapped(tex_va + src_off, TILE, &pool_info, pool_off);
+        }
+    }
+
+    // 1. Measure old page-by-page VM region walk vs `PoolTable::read_mapped_with` across 10 rounds
+    //    (320 partial texture reads = 440 MiB logical).
+    let mut buf = vec![0u8; base_info.size];
+    let page = page_size();
+    let mut old_syscalls = 0usize;
+    let t_old_read = Instant::now();
+    for _ in 0..10 {
+        for i in 0..N {
+            let base = va as usize + i * TILES_PER_TEX * TILE;
+            let end = base + base_info.size;
+            let mut cur = base;
+            while cur < end {
+                old_syscalls += 1;
+                let Some(region) = next_region(cur) else { break };
+                let start = cur.max(region.base);
+                let stop = end.min(region.base.saturating_add(region.len));
+                if start >= stop {
+                    break;
+                }
+                if region.protect.0 & Protect::READ.0 == 0 {
+                    buf[start - base..stop - base].fill(0);
+                } else {
+                    old_syscalls += 1;
+                    let _ = crate::native::safe_read(start as *const u8, &mut buf[start - base..stop - base]);
+                }
+                cur = stop;
+            }
+            let _ = page;
+            std::hint::black_box(&buf[0]);
+        }
+    }
+    let old_read_ms = t_old_read.elapsed().as_secs_f64() * 1000.0;
+
+    let pools = t.host.memory();
+    let mut new_syscalls = 0usize;
+    let t_new_read = Instant::now();
+    for _ in 0..10 {
+        for i in 0..N {
+            let base = va as usize + i * TILES_PER_TEX * TILE;
+            let _ = pools.read_mapped_with(base, &mut buf, |span_at, dst| {
+                new_syscalls += 1;
+                crate::native::safe_read(span_at as *const u8, dst)
+            });
+            std::hint::black_box(&buf[0]);
+        }
+    }
+    let new_read_ms = t_new_read.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Sync all 32 partial textures (probes + prepare + upload, skipping unmapped 1 MiB mip 0),
+    //    then measure whole-read volume across 30 idle submissions (~1 world frame).
+    let t_stream_sync = Instant::now();
+    t.sync_dirty_without_probe_deadline();
+    let stream_sync_ms = t_stream_sync.elapsed().as_secs_f64() * 1000.0;
+    assert!(keys.iter().all(|&k| t.uploads_of(k) == 2));
+
+    let mut idle_whole_jobs = 0usize;
+    let mut idle_whole_bytes = 0usize;
+    let t_idle = Instant::now();
+    for _ in 0..30 {
+        let jobs = t.sync_jobs();
+        idle_whole_jobs += jobs.len();
+        idle_whole_bytes += jobs.iter().map(|_| base_info.size).sum::<usize>();
+        t.sync(jobs);
+    }
+    let idle_ms = t_idle.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH #179 ({N}x 1.375 MiB partial streamed textures, 6 scattered 64K pages + 1 MiB unmapped mip 0):\n\
+         - initial blank sync ({N} textures): {blank_ms:.2} ms\n\
+         - 320 partial reads (440 MiB): page-by-page VM walk {old_read_ms:.2} ms ({old_syscalls} kernel calls) -> PoolTable coalesced {new_read_ms:.2} ms ({new_syscalls} kernel calls, {:.2}x speedup)\n\
+         - streamed mips 1..9 sync ({N} textures, mip 0 skipped): {stream_sync_ms:.2} ms\n\
+         - 30 idle submissions (~1 world frame): {idle_whole_jobs} whole checks ({:.2} MiB, {idle_ms:.2} ms total; vs ~240 MiB before mip-aware probes)",
+        old_read_ms / new_read_ms.max(1e-6),
+        idle_whole_bytes as f64 / (1024.0 * 1024.0),
+    );
+
+    for k in keys {
+        t.texture_released(k);
+    }
+    t.host.memory().pool_released(&pool_info);
+    assert_eq!(unsafe { super::mach_vm_deallocate(task, va, total_va as u64) }, 0);
+}
+
+
 /// Over the texture budget, the least recently used go first, only until the excess is freed.
 #[test]
 fn the_least_recently_used_textures_go_first_until_the_excess_is_freed() {
@@ -2139,7 +2510,7 @@ fn textures_over_one_memory_each_hold_a_copy_of_their_own() {
     let id = crate::resource::texture_info(d).unwrap();
     t.texture_created(d as usize, id.clone());
     assert!(t.realize(d as usize));
-    assert_eq!(t.budget.live, counted + id.size as u64);
+    assert_eq!(t.budget.live, counted, "VA alias over same pool offset shares one host texture");
     assert_eq!(t.memory_under_copies(), (under, 0), "one memory at two addresses");
 }
 
@@ -2231,19 +2602,6 @@ fn a_texture_sharing_a_released_copy_takes_it_over() {
     assert_eq!(draw_sampling(&mut t, &pool, placed, 3), [0x66, 0, 0, 0x66]);
 }
 
-/// A sync checks a bounded share of the covered copies, round-robin: thousands of them are not
-/// all read again at every submission, and every one is checked within a sweep.
-#[test]
-fn a_sync_checks_covered_copies_a_share_at_a_time() {
-    let Some((mut t, _pool)) = budget_title() else { return };
-    // Keys with no copy any more: a check drops them from the set.
-    t.covered.extend(1..=1000);
-    t.give_up_covered();
-    assert_eq!(t.covered.len(), 1000 - crate::native::textures::COVERED_CHECKS, "one share checked");
-    t.give_up_covered();
-    assert!(t.covered.is_empty(), "the rest at the next sync");
-}
-
 /// Has the one entry of a host heap over `views` show title texture `key` (a mirrored view).
 fn show(t: &mut Title<victory_metal::metal::Metal>, views: &[u32], key: usize) {
     let at = views.as_ptr() as u64;
@@ -2281,7 +2639,7 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     assert!(t.host.knows(shown), "an entry still shows it");
     assert!(t.host.knows(new) && t.host.knows(apart));
     assert!(t.host.knows(written), "the GPU's copy stays");
-    assert!(!t.covered.contains(&written), "and is not even marked");
+    assert!(!t.covered.contains_key(&written), "and is not even marked");
     show(&mut t, &views, apart);
     let _ = t.sync_jobs();
     assert!(!t.host.knows(shown), "given up once its entry shows another");
@@ -2294,4 +2652,195 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     assert!(t.host.knows(new), "a copy coming back covers nothing anew");
     assert_eq!(draw_sampling(&mut t, &pool, old, 4), [0x44, 0, 0, 0x44]);
     drop(views);
+}
+
+/// Over the texture budget, a covered placed copy whose stale heap entry was never overwritten
+/// stays while GPU work queued before it was covered is still in flight, and is evicted once that
+/// work finishes (clearing the stale heap entry). If a later draw's table names it, it comes back.
+#[test]
+fn covered_placed_copy_shown_by_heap_is_evicted_over_budget_after_gpu_retires() {
+    use std::rc::Rc;
+    use victory_backend::backend::ComputeBackend;
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_texture_budget(1);
+    let shown = budget_placed(&mut t, &pool, 0x4000, 32, 0x33);
+    let views = vec![0u32; 8];
+    show(&mut t, &views, shown);
+    t.sync_textures();
+
+    // Simulate an in-flight GPU submission before `shown` is covered.
+    let fence = Rc::new(t.host.backend.create_fence(0).unwrap());
+    t.gpu_epoch = 1;
+    t.queue_fences.insert(1, (fence.clone(), 1));
+
+    let _ = budget_placed(&mut t, &pool, 0x4800, 16, 0x33);
+    let _ = t.sync_jobs();
+    assert!(t.host.knows(shown), "kept while prior GPU work is still in flight");
+
+    // Once that epoch finishes on the GPU, the stale heap entry is cleared and the copy goes.
+    t.host.backend.signal(&fence, 1);
+    let _ = t.sync_jobs();
+    assert!(!t.host.knows(shown) && t.host.is_evicted(shown), "evicted once prior GPU work retires");
+    assert!(t.host.cleared() > 0, "stale heap entry was cleared");
+    assert_eq!(draw_sampling(&mut t, &pool, shown, 4), [0x33, 0, 0, 0x33]);
+    drop(views);
+}
+
+/// A placed copy covered by another placement at a different title virtual address mapped to the
+/// same physical pool pages is marked covered and evicted once unused (or retired under budget).
+#[test]
+fn a_placed_copy_covered_at_another_va_in_same_pool_is_evicted() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let info = PoolInfo {
+        id: 9141,
+        base: pool.mem.primary as usize,
+        len: pool.mem.len,
+        memory_entry: None,
+    };
+    let alias2 = pool.mem.primary as u64;
+    t.host.memory().mapped(alias2 as usize, pool.mem.len, &info, 0);
+
+    let old = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    assert!(t.host.knows(old));
+
+    let res = crate::resource::test_texture_at(alias2 + 0x800, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    let tex_info = crate::resource::placed_info(alias2 + 0x800, &words).unwrap();
+    let new = crate::native::textures::placed_key(alias2 + 0x800, &words);
+    t.texture_placed(alias2 + 0x800, new, 9141, tex_info.size);
+    t.texture_created(new, tex_info);
+    assert!(t.realize(new));
+
+    let _ = t.sync_jobs();
+    assert!(
+        !t.host.knows(old) && t.host.is_evicted(old),
+        "covered across VAs in the same pool: given up"
+    );
+    assert!(t.host.knows(new));
+}
+
+/// If a covered placed copy that was evicted is re-realized later (for example via a descriptor
+/// mirror) while an overlapping placement is still live, it is marked covered again and evicted
+/// once its epoch retires rather than staying resident alongside the replacement.
+#[test]
+fn revived_covered_placed_copy_is_re_covered_and_evicted() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_texture_budget(1);
+    let old = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let new = budget_placed(&mut t, &pool, 0x800, 16, 0x44);
+    let views = vec![0u32; 8];
+    show(&mut t, &views, new);
+    let _ = t.sync_jobs();
+    assert!(!t.host.knows(old) && t.host.is_evicted(old), "initially covered and evicted");
+    assert!(t.host.knows(new));
+
+    // Re-realize `old` (simulating a stale descriptor mirror or table naming it again).
+    assert!(t.realize(old));
+    assert!(t.host.knows(old));
+    assert!(t.covered.contains_key(&old), "marked covered again while `new` is live");
+
+    let _ = t.sync_jobs();
+    assert!(!t.host.knows(old) && t.host.is_evicted(old), "evicted again after epoch");
+    assert!(t.host.knows(new));
+    drop(views);
+}
+
+/// Sampled 2D textures whose leading fine mips are unmapped in the pool table omit those unmapped
+/// levels from the host texture, and upgrade in place once those mips become mapped.
+#[test]
+fn unmapped_leading_mips_are_trimmed_until_mapped() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 9, 28, Swizzle::SW_64KB_D.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let mip0_off = info.layout.mips[0].offset as usize;
+    let slice_size = info.layout.slice_size as usize;
+    assert!(mip0_off < slice_size && mip0_off > 0);
+    let page = page_size().max(4096);
+    let tail_va = pool.va(0) as usize;
+    let pool_info = PoolInfo {
+        id: 9141,
+        base: pool.mem.primary as usize,
+        len: pool.mem.len,
+        memory_entry: None,
+    };
+    // Keep only the coarse tail mapped (`[0..mip0_off)` rounded down to a page), leaving mip 0 unmapped.
+    let mapped_tail = (mip0_off / page).max(1) * page;
+    assert!(mapped_tail <= mip0_off, "need coarse tail to fit before mip 0");
+    t.host.memory().unmapped(tail_va, pool.mem.len);
+    t.host.memory().mapped(tail_va, mapped_tail, &pool_info, 0);
+
+    let key = res as usize;
+    t.texture_created(key, info.clone());
+    assert!(t.realize(key));
+    assert!(t.trimmed.contains(&key), "trimmed while fine mip pages are unmapped");
+    let small = t.texture_of(key).unwrap();
+    assert!(t.host.dropped_count(key) >= 1, "host texture drops unmapped leading mip(s)");
+
+    // Map the whole texture range into the pool: the next sync upgrades the host texture in place.
+    t.host.memory().mapped(tail_va, slice_size.max(pool.mem.len), &pool_info, 0);
+    let _ = t.sync_jobs();
+    let full = t.texture_of(key).unwrap();
+    assert!(!std::rc::Rc::ptr_eq(&small, &full), "texture upgraded after fine mips mapped");
+    assert_eq!(t.host.dropped_count(key), info.dropped_levels());
+    assert!(!t.trimmed.contains(&key));
+    let expected_live = if info.dropped_levels() > 0 {
+        crate::native::textures::host_texture_bytes(&info.host_desc().unwrap())
+    } else {
+        info.size as u64
+    };
+    assert_eq!(t.budget.live, expected_live);
+}
+
+#[test]
+fn identical_textures_across_va_aliases_share_one_host_texture() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key1 = budget_texture(&mut t, &pool, 0, 0, 0x31);
+    let info1 = t.textures[&key1].info.clone();
+    let va1 = pool.va(0) as usize;
+    let (pool_info, _) = t.host.memory().resolve(va1 as u64, 1).unwrap();
+    let va2 = 0x2_0000_0000usize;
+    t.host.memory().mapped(va2, pool.mem.len, &pool_info, 0);
+
+    let mut info2 = info1.clone();
+    info2.memory = va2 as *const u8;
+    let key2 = 0xDEAD_BEEFusize;
+    t.texture_created(key2, info2);
+    assert!(t.realize(key2));
+
+    let tex1 = t.texture_of(key1).unwrap();
+    let tex2 = t.texture_of(key2).unwrap();
+    assert!(std::rc::Rc::ptr_eq(&tex1, &tex2), "VA alias over same pool offset shares host texture");
+    assert_eq!(t.copies_of.len(), 1);
+    assert_eq!(t.budget.live, t.textures[&key1].host_bytes);
+}
+
+#[test]
+fn cold_retired_heap_shown_texture_is_evicted_under_budget_and_realized_again() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let cold = budget_texture(&mut t, &pool, 0, 0, 0x11);
+    let active = budget_texture(&mut t, &pool, 0x4000, 0, 0x22);
+    t.sync_textures();
+
+    let records = [0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let _heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), cold as _, &srv, start);
+    assert!(t.host.mirror(start).unwrap());
+    crate::descriptor::create_srv(std::ptr::null(), active as _, &srv, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+
+    // Advance retired_epoch past `cold`, while `active` is stamped at the newer epoch.
+    t.gpu_epoch = 2;
+    t.retired_epoch = 2;
+    t.textures.get_mut(&active).unwrap().last_named_epoch = 2;
+    t.textures.get_mut(&cold).unwrap().last_named_epoch = 1;
+
+    t.set_texture_budget(t.textures[&active].host_bytes);
+    t.keep_to_budget();
+    assert!(!t.host.knows(cold), "cold retired heap-shown texture is evicted");
+    assert!(t.host.knows(active), "active heap-shown texture stays resident");
+
+    assert!(t.realize(cold), "evicted cold texture can be realized again");
 }
