@@ -58,6 +58,8 @@ pub struct Heap {
     /// Residency set holding the heap buffer and everything its entries name.
     set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     dirty: Cell<bool>,
+    /// Allocations removed from `set` whose `Res` is kept alive until the next `set.commit()`.
+    pending_drop: RefCell<Vec<Res>>,
     /// The set asked to stay resident (`VICTORY_METAL_REQUEST_RESIDENCY`): it ends that when dropped.
     requested: bool,
 }
@@ -72,6 +74,7 @@ impl Drop for Heap {
             }
             set.removeAllAllocations();
             crate::metal::residency_timed("drop_commit", Some(&set), || set.commit());
+            self.pending_drop.borrow_mut().clear();
         }
     }
 }
@@ -578,11 +581,20 @@ impl Metal {
             drop(counts);
             if last && let Some(set) = &heap.set {
                 set.removeAllocation(ProtocolObject::from_ref(&*old));
-                crate::metal::residency_timed("remove_commit", Some(set), || set.commit());
-                heap.dirty.set(false);
+                let mut pending = heap.pending_drop.borrow_mut();
+                pending.push(old);
+                if pending.len() >= 1024 {
+                    crate::metal::residency_timed("remove_commit", Some(set), || set.commit());
+                    pending.clear();
+                    heap.dirty.set(false);
+                } else {
+                    heap.dirty.set(true);
+                }
+                drop(pending);
+            } else {
+                drop(old);
             }
             drop(old_tex_view);
-            drop(old);
         }
     }
 
@@ -650,6 +662,7 @@ impl Metal {
         if let Some(set) = &heap.set {
             if heap.dirty.replace(false) {
                 crate::metal::residency_timed("add_commit", Some(set), || set.commit());
+                heap.pending_drop.borrow_mut().clear();
                 self.request(set);
                 self.count(|c| {
                     c.heap_entries = c.heap_entries.max(heap.refs.borrow().len() as u64);
@@ -875,6 +888,7 @@ impl ResourceBackend for Metal {
             refs: RefCell::default(),
             typed_views: Cell::new(0),
             alloc_counts: RefCell::default(),
+            pending_drop: RefCell::default(),
             requested: set.is_some() && self.request_residency,
             set,
             dirty: Cell::new(false),
@@ -4195,5 +4209,26 @@ mod heap_usage_tests {
         m.residency_sets = false;
         let plain = m.create_heap(HeapKind::Resource, 1).unwrap();
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
+    }
+
+    #[test]
+    fn removing_heap_allocations_defers_drop_until_residency_commit() {
+        let Ok(mut m) = Metal::new() else { return };
+        if !m.residency_sets {
+            m.residency_sets = true;
+        }
+        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
+        if heap.set.is_none() {
+            return;
+        }
+        let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 64, 64)).unwrap();
+        m.write_texture(&heap, 0, &tex, 0.0);
+        m.clear_entry(&heap, 0);
+        assert_eq!(heap.pending_drop.borrow().len(), 1, "deferred until next residency commit");
+        assert!(heap.dirty.get());
+        let mut attached = Vec::new();
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        assert!(heap.pending_drop.borrow().is_empty(), "cleared after residency commit");
+        assert!(!heap.dirty.get());
     }
 }
