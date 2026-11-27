@@ -1554,6 +1554,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
     {
         use crate::descriptor::View;
         let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut records = Vec::new();
+        let mut parsed: Vec<[u32; 3]> = Vec::new();
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -1567,21 +1569,34 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     continue;
                 }
                 let step = Self::step(h.kind) as usize;
-                let mut records = vec![0u8; span.len() * step];
+                records.resize(span.len() * step, 0);
                 if !super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut records) {
                     continue;
                 }
-                for (i, record) in records.chunks(step).enumerate() {
+                parsed.clear();
+                for record in records.chunks(step) {
                     if record[..12] == [0; 12] {
                         continue;
                     }
-                    match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
-                        Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
-                        Some(View::Placed(_, res, d)) => {
-                            named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, &res))
+                    parsed.push([
+                        u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
+                        u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
+                        u32::from_le_bytes(record[8..12].try_into().expect("4 bytes")),
+                    ]);
+                }
+                if !parsed.is_empty() {
+                    crate::descriptor::with_views(&parsed, |v| match v {
+                        View::Shader(r, _) | View::Unordered(r, ..) => {
+                            named.insert(*r);
                         }
-                        _ => continue,
-                    };
+                        View::Placed(_, res, d) => {
+                            named.insert(super::textures::placed_key(
+                                u64::from(d[10]) | u64::from(d[11]) << 32,
+                                res,
+                            ));
+                        }
+                        _ => {}
+                    });
                 }
             }
         }
@@ -1597,12 +1612,18 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// they were last mirrored. The title copies records into its shader-visible heaps with plain
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
-    fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+    fn remirror_tables(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        remirrored: &mut std::collections::HashSet<(u64, usize, usize)>,
+        span_buf: &mut Vec<u8>,
+    ) {
         let pool_gen = self.memory.generation();
         let res_gen = self.resources_epoch.get();
+        let mut todo: Vec<(usize, [u8; 12])> = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            let (mut checked, mut changed) = (0, 0);
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
             if heap_set_trace().is_some() {
@@ -1613,28 +1634,41 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
                 used[*at..end].fill(frame);
             }
+            if !remirrored.insert((h.start, *at, end)) {
+                continue;
+            }
+            let (mut checked, mut changed) = (0, 0);
             // The whole span in one read (a system call each); entry by entry only if part of it
             // cannot be read.
-            let mut span = vec![0u8; end.saturating_sub(*at) * step];
-            let whole = super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span);
-            for index in *at..end {
-                let handle = h.start + (index * step) as u64;
-                let record = if whole {
-                    span[(index - *at) * step..][..12].try_into().expect("12 bytes")
-                } else {
-                    record_at(handle)
-                };
-                checked += 1;
-                let seen = h.mirrored.borrow().get(&index).copied();
-                // An empty record is mirrored only if a view was mirrored there before: the title
-                // zeroed it with stores, and its view-stride dword must go to 0.
-                if seen == Some(record)
-                    || (record == [0; 12] && seen.is_none())
-                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
-                {
-                    continue;
+            span_buf.resize(end.saturating_sub(*at) * step, 0);
+            let whole = super::safe_read((h.start + (*at * step) as u64) as *const u8, span_buf);
+            todo.clear();
+            {
+                let mirrored = h.mirrored.borrow();
+                let pending = h.pending_mirror.borrow();
+                for index in *at..end {
+                    let handle = h.start + (index * step) as u64;
+                    let record: [u8; 12] = if whole {
+                        span_buf[(index - *at) * step..][..12].try_into().expect("12 bytes")
+                    } else {
+                        record_at(handle)
+                    };
+                    checked += 1;
+                    let seen = mirrored.get(&index).copied();
+                    // An empty record is mirrored only if a view was mirrored there before: the title
+                    // zeroed it with stores, and its view-stride dword must go to 0.
+                    if seen == Some(record)
+                        || (record == [0; 12] && seen.is_none())
+                        || pending.get(&index) == Some(&(record, pool_gen, res_gen))
+                    {
+                        continue;
+                    }
+                    changed += 1;
+                    todo.push((index, record));
                 }
-                changed += 1;
+            }
+            for &(index, record) in &todo {
+                let handle = h.start + (index * step) as u64;
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 match self.mirror(handle) {
@@ -2541,7 +2575,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
             .collect()
     }
 
-    fn prep(&self, cmd: &Cmd<B>) -> Result<Prep<B>, String> {
+    fn prep(
+        &self,
+        cmd: &Cmd<B>,
+        remirrored: &mut std::collections::HashSet<(u64, usize, usize)>,
+        span_buf: &mut Vec<u8>,
+    ) -> Result<Prep<B>, String> {
         let mut p = Prep {
             root: RootArgs::default(),
             ps_root: None,
@@ -2553,7 +2592,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
             count: None,
             heap: None,
         };
-        self.forget_released();
         match cmd {
             Cmd::Dispatch {
                 root,
@@ -2581,7 +2619,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
-                self.remirror_tables(root, pso.binding.as_ref());
+                self.remirror_tables(root, pso.binding.as_ref(), remirrored, span_buf);
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
@@ -2619,7 +2657,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 if !vertex.is_empty() {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
-                self.remirror_tables(root, binding.as_deref());
+                self.remirror_tables(root, binding.as_deref(), remirrored, span_buf);
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
@@ -2690,6 +2728,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     ) -> Result<(), String> {
         let _counted = super::descriptor_trace::Submission;
         self.follow_title_pages();
+        self.forget_released();
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console
@@ -2739,6 +2778,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
             }
         }
+        let mut remirrored = std::collections::HashSet::new();
+        let mut span_buf = Vec::new();
         for (li, ci, c) in lists
             .iter()
             .enumerate()
@@ -2765,7 +2806,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c);
+            let prepared = self.prep(c, &mut remirrored, &mut span_buf);
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
