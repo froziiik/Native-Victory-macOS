@@ -236,7 +236,7 @@ fn refresh(t: &mut MetalTitle) {
         }
     }
     for (fence, value) in t.completed() {
-        crate::fence::raise(fence as This, value);
+        crate::fence::sync_host(fence as This, value);
     }
 }
 
@@ -343,19 +343,23 @@ pub(crate) fn queue_released(queue: This) {
 }
 
 /// `ID3D12Fence::Signal`.
-pub(crate) fn fence_signal(fence: This, value: u64) {
+pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
     let initial = crate::fence::initial(fence);
-    with_title(|t| t.signal_cpu(fence as usize, initial, value));
+    with_title(|t| {
+        t.signal_cpu(fence as usize, initial, value);
+        crate::fence::set(fence, value);
+    })
+    .is_some()
 }
 
-/// The value fence `fence` has completed, queues pumped first.
-pub(crate) fn fence_poll(fence: This) -> u64 {
+/// Syncs fence `fence`'s completed value from the host, queues pumped first.
+pub(crate) fn fence_poll(fence: This) {
     let initial = crate::fence::initial(fence);
     with_title(|t| {
         t.pump();
-        t.fence_value(fence as usize, initial)
-    })
-    .unwrap_or(initial)
+        let value = t.fence_value(fence as usize, initial);
+        crate::fence::sync_host(fence, value);
+    });
 }
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
@@ -466,9 +470,39 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             let bgra = matches!(info.format, 87 | 91);
             let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
             out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("m{time}_{n}.ppm")), out);
+            write_dump(&dir, &format!("m{time}_{n}.ppm"), &out);
         }
     });
+}
+
+/// Writes one image of a dump switch (`VICTORY_DUMP_TITLE`, `VICTORY_DUMP_TARGETS`,
+/// `VICTORY_TRACE_PASSES`) into `dir`, making the folder first. The first write that fails is
+/// logged; later failures are not, so a bad folder costs one line, not one per image.
+fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> bool {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let dir = std::path::Path::new(dir);
+    let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), bytes));
+    if let Err(e) = &result {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "dump image {} not written (later failures are not logged)", dir.join(name).display());
+        }
+    }
+    result.is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn a_dump_makes_its_folder_and_reports_a_write_it_cannot_make() {
+    let base = std::env::temp_dir().join(format!("victory-dump-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("not/made/yet");
+    assert!(write_dump(dir.to_str().unwrap(), "p0.ppm", b"P6\n1 1\n255\n\0\0\0"));
+    assert_eq!(std::fs::read(dir.join("p0.ppm")).unwrap().len(), 14);
+    // A file where the folder should be: the write fails and says so, without a panic.
+    let blocked = base.join("file");
+    std::fs::write(&blocked, b"").unwrap();
+    assert!(!write_dump(blocked.join("sub").to_str().unwrap(), "p1.ppm", b""));
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// `VICTORY_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
@@ -516,7 +550,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 }
                 let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                 out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format)), out);
+                write_dump(&dir, &format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format), &out);
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, "target dumped");
                 continue;
             }
@@ -529,11 +563,11 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             let bgra = matches!(info.format, 87 | 91);
             let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
             out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}.ppm", info.memory as usize)), out);
+            write_dump(&dir, &format!("t{n}_{now}_{:x}.ppm", info.memory as usize), &out);
             // The alpha channel as grey.
             let mut alpha = format!("P6\n{w} {h}\n255\n").into_bytes();
             alpha.extend(px.as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[3], p[3]]));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize)), alpha);
+            write_dump(&dir, &format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize), &alpha);
             tracing::info!(n, key = format!("{key:#x}"), w, h, "target dumped");
         }
     });
@@ -542,17 +576,22 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
 /// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
 fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
     let word = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
-    // An unsigned small float: `mbits` mantissa bits over a 5-bit exponent.
+    // The magnitude of a small float with `mbits` mantissa bits and a 5-bit exponent.
     let small = |v: u32, mbits: u32| {
         let (e, m) = ((v >> mbits) & 0x1f, v & ((1 << mbits) - 1));
-        if e == 0 { m as f32 * 2f32.powi(-14 - mbits as i32) } else { (1.0 + m as f32 / (1 << mbits) as f32) * 2f32.powi(e as i32 - 15) }
+        match (e, m) {
+            (0, m) => m as f32 * 2f32.powi(-14 - mbits as i32),
+            (31, 0) => f32::INFINITY,
+            (31, _) => f32::NAN,
+            _ => (1.0 + m as f32 / (1 << mbits) as f32) * 2f32.powi(e as i32 - 15),
+        }
     };
     match format {
         2 => [0, 4, 8].map(|i| f32::from_bits(word(i))),
         10 => [0, 2, 4].map(|i| {
             let h = u32::from(u16::from_le_bytes([p[i], p[i + 1]]));
             let v = small(h & 0x7fff, 10);
-            if h >> 15 == 1 { -v } else if (h >> 10) & 0x1f == 0x1f { f32::NAN } else { v }
+            if h >> 15 == 1 { -v } else { v }
         }),
         24 => [0, 10, 20].map(|s| ((word(0) >> s) & 0x3ff) as f32 / 1023.0),
         _ => {
@@ -560,6 +599,29 @@ fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
             [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5)]
         }
     }
+}
+
+#[test]
+fn hdr_dump_preserves_non_finite_channels() {
+    let rgba16 = |words: [u16; 4]| {
+        let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        decode_hdr(10, &bytes)
+    };
+    let rgb11 = |r: u32, g: u32, b: u32| {
+        decode_hdr(26, &(r | (g << 11) | (b << 22)).to_le_bytes())
+    };
+
+    let [r, g, b] = rgba16([0x7c00, 0xfc00, 0xfe00, 0]);
+    assert_eq!(r, f32::INFINITY);
+    assert_eq!(g, f32::NEG_INFINITY);
+    assert!(b.is_nan());
+    assert_eq!(rgba16([0x3c00, 0xb800, 1, 0]), [1.0, -0.5, 2f32.powi(-24)]);
+
+    let [r, g, b] = rgb11(0x7c0, 0x7e0, 0x3e0);
+    assert_eq!(r, f32::INFINITY);
+    assert!(g.is_nan());
+    assert_eq!(b, f32::INFINITY);
+    assert_eq!(rgb11(0x3c0, 1, 0x1c0), [1.0, 2f32.powi(-20), 0.5]);
 }
 
 /// A texture operation the native host does not do (copies, resolves), counted by the trace.
@@ -1289,6 +1351,24 @@ fn pass_note_op(l: &mut MetalList, what: &str, src: Option<usize>, dst: Option<u
     l.list.notes.push((at, format!("kind={what} src={:?} dst={:?}", src.map(pass_tex), dst.map(pass_tex))));
 }
 
+/// The description of a texture the pass trace named: the title's object at `key`, else the
+/// host's own record (`host`). A placed texture's key is no object's address
+/// (`textures::placed_key` sets its top bit), so only the host's record describes it: reading it
+/// as an object crashed the game at the window's last present.
+fn pass_info(key: usize, host: impl Fn(usize) -> Option<super::textures::TextureInfo>) -> Option<super::textures::TextureInfo> {
+    if key >> (usize::BITS - 1) != 0 {
+        return host(key);
+    }
+    crate::resource::texture_info(key as This).or_else(|| host(key))
+}
+
+#[cfg(test)]
+#[test]
+fn the_pass_trace_reads_no_object_at_a_placed_textures_key() {
+    let key = super::textures::placed_key(0x1000, &[0; 14]);
+    assert!(pass_info(key, |_| None).is_none());
+}
+
 /// At each present: switch the window on and off, and while on write every texture the window's
 /// work named: its range, how much is non-zero and not finite, and (colour formats) an image.
 fn pass_present(resource: This) {
@@ -1336,7 +1416,7 @@ fn pass_present(resource: This) {
     if !keys.contains(&(resource as usize)) { keys.push(resource as usize); }
     with_title(|t| {
         for key in keys {
-            let Some(info) = crate::resource::texture_info(key as This).or_else(|| t.info_of(key).cloned()) else { continue };
+            let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
             let bpp = match info.format { 2 => 16, 10 | 11 | 16 => 8, 24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4, 49 | 54 | 56 | 57 => 2, 61 | 62 | 65 => 1, _ => 0 };
             // A 3D texture (a colour grading table) is read whole; arrays are skipped.
@@ -1391,7 +1471,7 @@ fn pass_present(resource: This) {
                     out.extend(raw.chunks_exact(bpp).flat_map(|p| [p[0], p[bpp / 2], p[bpp - 1]]));
                 }
             }
-            let _ = std::fs::write(std::path::Path::new(dir).join(&name), out);
+            write_dump(dir, &name, &out);
             eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
     });
@@ -1673,6 +1753,7 @@ pub(crate) fn install_test_render_pipeline(
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
+        _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {}
         Pipe::Compute(pso) => {
             trace_record_dispatch(t, l, "ran");
             if pass_on() {
@@ -1718,11 +1799,38 @@ fn stage_hashes(pipeline: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `VICTORY_SKIP_PIPELINES=<hash>[,<hash>...]` (debugging): whether title pipeline `pipeline`
+/// has a shader of one of the listed 16-digit hashes, so that its draws and dispatches are
+/// dropped (to see which work makes a fault in the picture). Read once; off when unset.
+fn skipped_pipeline(pipeline: usize) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        crate::pipeline::parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default())
+    });
+    !hashes.is_empty()
+        && crate::pipeline::native_stages(pipeline as This)
+            .is_some_and(|(stages, _)| stages.iter().any(|(_, sh)| hashes.contains(&sh.hash)))
+}
+
+/// A dispatch of a pipeline `VICTORY_SKIP_PIPELINES` lists: counted as dropped and noted in the
+/// pass trace. Returns whether it was skipped.
+fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
+    if !skipped_pipeline(l.pipeline) {
+        return false;
+    }
+    dropped("a dispatch skipped by VICTORY_SKIP_PIPELINES");
+    if pass_on() {
+        pass_note(t, l, &format!("dispatch {how}"), "skipped by VICTORY_SKIP_PIPELINES", true, 1);
+    }
+    true
+}
+
 /// `DispatchX` with thread counts (`crate::list::dispatch_x`). Without the translation for
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
 pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
     with_list(this, |t, l| match thread_pipe(t, l.pipeline) {
+        _ if skipped_dispatch(t, l, &format!("threads {threads:?}")) => {}
         Pipe::Compute(pso) => {
             if pass_on() {
                 pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
@@ -1905,6 +2013,11 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
 }
 
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
+    if skipped_pipeline(l.pipeline) {
+        dropped("a draw skipped by VICTORY_SKIP_PIPELINES");
+        trace_drop(l);
+        return None;
+    }
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
         trace_drop(l);
@@ -2122,6 +2235,7 @@ pub(crate) fn execute_indirect(
         Command::Dispatch => {
             let mut start = std::time::Instant::now();
             with_list(this, |t, l| match (start = std::time::Instant::now(), pipe(t, l.pipeline, &TargetFormats::default())).1 {
+                _ if skipped_dispatch(t, l, "indirect") => {}
                 Pipe::Compute(pso) => {
                     let found = std::time::Instant::now();
                     let _timed = Defer(|| note_indirect(max, start, found));

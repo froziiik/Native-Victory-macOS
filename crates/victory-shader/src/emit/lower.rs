@@ -1073,6 +1073,15 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            // A wave64 mesh program's `v_readfirstlane_b32` reads its console wave's first lane,
+            // which is in the other 32-lane host wave when the first one has no lane on (and
+            // the value can differ between the halves: meshlets packed several to a group give
+            // each lane its own meshlet's counts). Where every thread runs the block once, the
+            // two halves exchange their first lanes through group-shared memory (`halves.rs`).
+            if x.native.wave64 && insts().any(|i| i.name() == "v_readfirstlane_b32") {
+                once = once_blocks(p);
+                s.xchg_dwords = ms.threads.next_multiple_of(64);
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -9597,6 +9606,33 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
                 int(self, r)
             }
+            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+                // Two 32-bit integers saturated to 16 bits, src0 in the low half and src1 in the
+                // high one (RDNA2 ISA, VOP3 opcodes 0x36a and 0x36b; Mesa's ACO selects
+                // `pack_uint_2x16` and `pack_sint_2x16`, which NIR defines as clamping, to them).
+                let signed = name == "v_cvt_pk_i16_i32";
+                let mut halves = [self.s.m.i32(0); 2];
+                for (k, half) in halves.iter_mut().enumerate() {
+                    let a = s(self, k)?;
+                    let x = if signed {
+                        let (lo, hi) = (self.s.m.i32(-32768i32 as u32), self.s.m.i32(32767));
+                        let below = self.s.m.cmp(c, pred::SLT, a, lo);
+                        let a = self.s.m.select(c, below, lo, a);
+                        let above = self.s.m.cmp(c, pred::SGT, a, hi);
+                        self.s.m.select(c, above, hi, a)
+                    } else {
+                        let max = self.s.m.i32(0xFFFF);
+                        let above = self.s.m.cmp(c, pred::IUGT, a, max);
+                        self.s.m.select(c, above, max, a)
+                    };
+                    let low = self.s.m.i32(0xFFFF);
+                    *half = self.s.m.bin(c, Bin::And, x, low);
+                }
+                let k16 = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+                let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+                int(self, r)
+            }
             "v_cvt_pknorm_u16_f32" | "v_cvt_pknorm_i16_f32" => {
                 // Two floats as 16-bit normalized integers, src0 in the low
                 // half and src1 in the high one: round(clamp(x, lo, 1) * max)
@@ -9868,6 +9904,16 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's read of a descriptor dword: the lane's own.
                 let a = s(self, 0)?;
                 int(self, a)
+            }
+            "v_readfirstlane_b32"
+                if self.s.mesh.is_some()
+                    && self.s.xchg_dwords > 0
+                    && self.once.get(self.cur_ir).copied().unwrap_or(false) =>
+            {
+                let a = s(self, 0)?;
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let r = self.mesh_first_lane(a, on);
+                int(self, r)
             }
             "v_readfirstlane_b32" if self.x.st.lockstep => {
                 // Lockstep: every thread runs, so the first lane is the wide EXEC's.

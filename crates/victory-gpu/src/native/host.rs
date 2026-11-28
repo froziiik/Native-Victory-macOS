@@ -7,13 +7,17 @@
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
-use super::list::{Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets};
+use super::list::{
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets,
+};
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use victory_backend::backend::{Dispatch, Heaps, RootArgs};
+use victory_backend::backend::{
+    Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
+};
 use victory_backend::resources::*;
 
 #[cfg(test)]
@@ -176,6 +180,9 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
             indirect: self.indirect.clone(),
             count: self.count.clone(),
             heap: self.heap.clone(),
+            heap_all_stages: self.heap_all_stages,
+            heap_all_writes: self.heap_all_writes,
+            heap_ranges: self.heap_ranges,
         }
     }
 }
@@ -196,6 +203,72 @@ struct Prep<B: GraphicsBackend> {
     count: Option<(Rc<B::Buffer>, *const u8, u32)>,
     /// The resource heap the work needs in place of the one the title bound (none bound).
     heap: Option<Rc<NativeHeap<B>>>,
+    /// Unbounded stage bits (`STAGE_FIRST`, `STAGE_FRAGMENT`), whether any unbounded stage may
+    /// write to the resource heap, and `[start, end)` into `execute`'s shared `HeapRange` buffer.
+    heap_all_stages: u8,
+    heap_all_writes: bool,
+    heap_ranges: (usize, usize),
+}
+
+fn push_stage_heap_ranges<B: GraphicsBackend>(
+    stage: &StageHeapAccess,
+    fragment: bool,
+    root: &[Option<Root<B>>],
+    bound_heap: Option<&Rc<NativeHeap<B>>>,
+    p: &mut Prep<B>,
+    ranges_from: usize,
+    ranges: &mut Vec<HeapRange>,
+) {
+    if stage.unbounded {
+        p.heap_all_stages |= if fragment { STAGE_FRAGMENT } else { STAGE_FIRST };
+        p.heap_all_writes |= stage.unbounded_writes;
+        if stage.unbounded_writes {
+            return;
+        }
+    }
+    let max_idx = victory_shader::emit::HEAP_VIEWS as usize - 1;
+    let mut push = |start: usize, end: usize, writes: bool| {
+        if start >= end || (stage.unbounded && !writes) {
+            return;
+        }
+        if ranges.len() > ranges_from
+            && let Some(last) = ranges.last_mut()
+            && last.end == start
+            && last.writes == writes
+            && last.fragment == fragment
+        {
+            last.end = end;
+        } else {
+            ranges.push(HeapRange {
+                start,
+                end,
+                writes,
+                fragment,
+            });
+        }
+    };
+    for &elem in &stage.bounded {
+        match elem {
+            StageHeapElem::Table { slot, offset, writes } => {
+                if let Some(Some(Root::Table(h, at))) = root.get(usize::from(slot))
+                    && h.kind == HeapKind::Resource
+                {
+                    let idx = (*at + offset as usize).min(max_idx);
+                    push(idx, idx + 1, writes);
+                }
+            }
+            StageHeapElem::Pairs { writes } => {
+                if let Some(bh) = bound_heap {
+                    let pairs = bh.pairs.get().1;
+                    push(bh.count, bh.count + 2 * pairs, writes);
+                }
+            }
+            StageHeapElem::Fixed { index, writes } => {
+                let idx = (index as usize).min(max_idx);
+                push(idx, idx + 1, writes);
+            }
+        }
+    }
 }
 
 /// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
@@ -553,12 +626,15 @@ impl<B: GraphicsBackend> NativeHost<B> {
     }
 
     /// Mirrors again, once per pool-table change and before the work that reads them, the heap
-    /// buffer views over title memory no pool run holds whose pages changed since they were
-    /// written: a wrap whose mappings the title changed or removed, and a null view whose gap the
-    /// title has mapped since. A shader can load such an entry from the heap itself (the
+    /// buffer views over title memory whose pages changed since they were written: a view one
+    /// pool run holds or a wrap whose mappings the title changed or removed, and a null view whose
+    /// gap the title has mapped since. A shader can load such an entry from the heap itself (the
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
+    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
+    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
+    // changed since the last look if the looks get slow.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
@@ -1361,8 +1437,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 let found = self.resolve(addr, u64::from(size)).map(|(b, p)| (b, p, None));
                 let (buf, ptr) = match found.map_or_else(|e| alias().ok_or(e), Ok) {
                     Ok((buf, ptr, wrapped)) => {
+                        // A view one pool run holds is followed as a wrap is: the title maps
+                        // other pool pages under the same addresses (memory it frees and takes
+                        // again) and writes the same record, so nothing else mirrors it again.
+                        // Memory outside the pool table (the host's own) has no signature.
+                        let sig = wrapped.or_else(|| self.alias_signature(addr, u64::from(size)));
                         let mut views = heap.title_views.borrow_mut();
-                        match wrapped {
+                        match sig {
                             Some(sig) => {
                                 views.insert(index, (addr, u64::from(size), Some(sig)));
                             }
@@ -1431,9 +1512,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     }
                     return Ok(false);
                 };
-                if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
-                    self.unordered.borrow_mut().insert(resource);
-                }
                 // A depth-plane view of a depth texture that compute writes shows its twin.
                 let (twin, stale) = self.depth_twin(resource, tex, format, &view, &resources);
                 remirror = stale;
@@ -1441,6 +1519,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     Some((t, f)) => (t, Some(*f)),
                     None => (tex, format),
                 };
+                if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
+                    self.unordered.borrow_mut().insert(resource);
+                }
                 match (mips, format) {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
@@ -1517,11 +1598,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
-            for index in *at..end {
-                match crate::descriptor::view(h.start + index as u64 * Self::step(h.kind)) {
-                    Some(crate::descriptor::View::Unordered(r, ..)) => written.push(r),
-                    Some(crate::descriptor::View::Placed(true, res, d)) if res[0] > 1 => {
+            let records: Vec<[u32; 3]> = Self::table_records(h, Self::table_span(h, slot, *at, binding))
+                .iter()
+                .map(|r| std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes"))))
+                .collect();
+            for view in crate::descriptor::views_of(&records).into_iter().flatten() {
+                match view {
+                    crate::descriptor::View::Unordered(r, ..) => written.push(r),
+                    crate::descriptor::View::Placed(true, res, d) if res[0] > 1 => {
                         let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                         written.push(super::textures::placed_key(address, &res));
                     }
@@ -1540,6 +1624,19 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// [`Self::TABLE_CHECK`], within the heap.
     fn table_span(h: &NativeHeap<B>, slot: usize, at: usize, binding: Option<&Binding>) -> std::ops::Range<usize> {
         at..(at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count)
+    }
+
+    /// The title's records of entries `span` of `h`: the whole span in one read (a system call),
+    /// entry by entry only if part of it cannot be read. Never plain loads: an unreadable record
+    /// reads as zeros.
+    fn table_records(h: &NativeHeap<B>, span: std::ops::Range<usize>) -> Vec<[u8; 12]> {
+        let step = Self::step(h.kind) as usize;
+        let mut bytes = vec![0u8; span.len() * step];
+        if super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut bytes) {
+            bytes.chunks(step).map(|r| r[..12].try_into().expect("12 bytes")).collect()
+        } else {
+            span.map(|index| record_at(h.start + (index * step) as u64)).collect()
+        }
     }
 
     /// The resources the records of the tables `lists`' draws and dispatches bind name now: the
@@ -2566,7 +2663,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         (1..*n)
             .map(|i| {
                 let mut q = p.clone();
-                q.indirect = Some(self.resolve(first + u64::from(i) * u64::from(*stride), indirect_size(cmd))?);
+                q.indirect = Some(self.resolve_or_alias(first + u64::from(i) * u64::from(*stride), indirect_size(cmd))?);
                 if let (Some((b, at, _)), Some((_, index))) = (&p.count, count) {
                     q.count = Some((b.clone(), *at, index + i));
                 }
@@ -2580,7 +2677,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
         cmd: &Cmd<B>,
         remirrored: &mut std::collections::HashSet<(u64, usize, usize)>,
         span_buf: &mut Vec<u8>,
+        ranges: &mut Vec<HeapRange>,
     ) -> Result<Prep<B>, String> {
+        let range_start = ranges.len();
         let mut p = Prep {
             root: RootArgs::default(),
             ps_root: None,
@@ -2591,6 +2690,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
             indirect: None,
             count: None,
             heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (range_start, range_start),
         };
         match cmd {
             Cmd::Dispatch {
@@ -2632,8 +2734,23 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     if b.view_addresses {
                         self.view_address_args(heaps.0.as_ref(), &mut p)?;
                     }
+                    let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                    push_stage_heap_ranges(
+                        &b.heap_access,
+                        false,
+                        root,
+                        bh.as_ref(),
+                        &mut p,
+                        range_start,
+                        ranges,
+                    );
+                    p.heap_ranges = (range_start, ranges.len());
                 }
-                None => self.root_args(root, &mut p)?,
+                None => {
+                    self.root_args(root, &mut p)?;
+                    p.heap_all_stages = STAGE_FIRST;
+                    p.heap_all_writes = true;
+                }
             }},
             Cmd::Draw {
                 root,
@@ -2700,6 +2817,40 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         p.index = Some(self.resolve_span(*a, u64::from(*size))?);
                     }
                 }
+                match binding {
+                    Some(b) => {
+                        let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                        push_stage_heap_ranges(
+                            &b.heap_access,
+                            false,
+                            root,
+                            bh.as_ref(),
+                            &mut p,
+                            range_start,
+                            ranges,
+                        );
+                        if let Some(ps_access) = b
+                            .ps_heap_access
+                            .as_ref()
+                            .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
+                        {
+                            push_stage_heap_ranges(
+                                ps_access,
+                                true,
+                                root,
+                                bh.as_ref(),
+                                &mut p,
+                                range_start,
+                                ranges,
+                            );
+                        }
+                        p.heap_ranges = (range_start, ranges.len());
+                    }
+                    None => {
+                        p.heap_all_stages = STAGE_FIRST | STAGE_FRAGMENT;
+                        p.heap_all_writes = true;
+                    }
+                }
             }
             Cmd::Copy { dst, src, len } => {
                 p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
@@ -2727,6 +2878,11 @@ impl<B: GraphicsBackend> NativeHost<B> {
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
         let _counted = super::descriptor_trace::Submission;
+        // `VICTORY_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into
+        // prep (everything before encoding: page following and per-command preparation) and
+        // encode+commit (#461).
+        let timing = env_set!("VICTORY_SUBMIT_TIMING");
+        let t0 = timing.then(std::time::Instant::now);
         self.follow_title_pages();
         self.forget_released();
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
@@ -2758,6 +2914,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let trace = env_set!("VICTORY_TRACE_TARGETS");
         let mut cmds: Vec<&Cmd<B>> = Vec::new();
         let mut preps = Vec::new();
+        let mut heap_ranges: Vec<HeapRange> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
@@ -2806,7 +2963,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c, &mut remirrored, &mut span_buf);
+            let prepared = self.prep(c, &mut remirrored, &mut span_buf, &mut heap_ranges);
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -2947,6 +3104,11 @@ impl<B: GraphicsBackend> NativeHost<B> {
                                     sampler: h.1.as_ref().map(|s| &s.heap),
                                 },
                                 None => heaps(h),
+                            },
+                            heap_access: HeapAccess {
+                                all_stages: preps[k].heap_all_stages,
+                                all_writes: preps[k].heap_all_writes,
+                                ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
                             },
                             groups: *groups,
                             threads_per_group: pso.threads,
@@ -3146,6 +3308,11 @@ impl<B: GraphicsBackend> NativeHost<B> {
                                         },
                                         None => heaps(h),
                                     },
+                                    heap_access: HeapAccess {
+                                        all_stages: preps[k].heap_all_stages,
+                                        all_writes: preps[k].heap_all_writes,
+                                        ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                                    },
                                     resources: preps[k].bufs.iter().map(|b| &**b).collect(),
                                     vertex_buffers: preps[k]
                                         .vertex
@@ -3164,6 +3331,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             });
         }
         self.passes.set(self.passes.get() + passes.len() as u64);
+        let t_encode = t0.map(|_| std::time::Instant::now());
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -3172,18 +3340,31 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 signals,
             },
         );
+        if let Some(t0) = t0 {
+            let total = t0.elapsed();
+            let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
+            let prep = total.checked_sub(submit).unwrap_or_default();
+            tracing::info!("{}", submit_timing_line(lists.len(), cmds.len(), prep, submit));
+        }
         // A refused submission must not lose its bottom-of-pipe value writes: another queue waits
         // on one of them with no other way to go on, and a lost write is the title's
-        // `Unsignaled CrossQueueBarrier`, which kills it (#80). Only the lost passes' fills are
-        // made here on the CPU: a committed submission's kept passes still run on the GPU (paying
-        // their fills too could let a waiting queue go on before earlier GPU passes have run, and
-        // the GPU's later fill would overwrite a newer value the title wrote), and a submission
-        // that never committed lost every pass. Pass `n` is group `n` below.
-        if let Err(f) = &submitted {
-            let lost: Vec<usize> = (0..groups.len()).collect();
+        // `Unsignaled CrossQueueBarrier`, which kills it (#80).
+        //
+        // A command buffer that committed carries the refused passes' fills itself: the backend
+        // re-encodes them as a blit pass of the same command buffer, in the GPU's order (after
+        // the passes that ran, before the fence signals), so a queue the fence releases or a
+        // value wait the CPU polls sees the writes only once this submission's earlier GPU passes
+        // have run. Paying them here instead would let a waiting queue go on before those passes
+        // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
+        //
+        // A submission that never committed lost every pass, and no GPU work of its is in
+        // flight: its fills are paid here on the CPU. Pass `n` is group `n` below.
+        if let Err(f) = &submitted
+            && !f.committed
+        {
             let mut paid = 0usize;
-            for n in lost {
-                let Group::Blit(a, b) = &groups[n] else { continue };
+            for group in &groups {
+                let Group::Blit(a, b) = group else { continue };
                 for k in *a..*b {
                     if let Cmd::Fill { len, value, .. } = cmds[k] {
                         let (_, ptr) = &preps[k].blit[0];
@@ -3197,9 +3378,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
-                    tracing::warn!("native host pays a lost pass's value writes on the CPU (first time; each after at debug level)");
+                    tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
                 });
-                tracing::debug!("native host paid {paid} value writes of lost passes on the CPU: {f}");
+                tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
             }
         }
         submitted.map_err(|e| e.to_string())
@@ -3224,6 +3405,37 @@ fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
 #[cfg(any(test, target_os = "macos"))]
 fn changed_entries<'a>(note: &str, now: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
     now.filter(|e| !note.contains(&format!("\"{e}\""))).collect()
+}
+
+/// The `VICTORY_SUBMIT_TIMING=1` line for one `ExecuteCommandLists` (#461): the submission's
+/// CPU time from entry to commit, split into prep (page following and per-command preparation:
+/// translation, descriptor remirror, memory syncs) and encode+commit.
+fn submit_timing_line(
+    lists: usize,
+    cmds: usize,
+    prep: std::time::Duration,
+    submit: std::time::Duration,
+) -> String {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    format!(
+        "submit timing: lists={lists} cmds={cmds} prep={:.1}ms encode_commit={:.1}ms total={:.1}ms",
+        ms(prep),
+        ms(submit),
+        ms(prep + submit)
+    )
+}
+
+#[test]
+fn submit_timing_line_splits_prep_from_encode_commit() {
+    use std::time::Duration;
+    assert_eq!(
+        submit_timing_line(2, 17, Duration::from_micros(1500), Duration::from_micros(300)),
+        "submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms"
+    );
+    assert_eq!(
+        submit_timing_line(0, 0, Duration::ZERO, Duration::ZERO),
+        "submit timing: lists=0 cmds=0 prep=0.0ms encode_commit=0.0ms total=0.0ms"
+    );
 }
 
 #[test]
