@@ -23,6 +23,7 @@ const ORIGIN: u32 = 0;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
+const THIRTIETH: Duration = Duration::from_micros(33_333);
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 const TWENTIETH: Duration = Duration::from_micros(8_333);
 
@@ -31,6 +32,8 @@ const TWENTIETH: Duration = Duration::from_micros(8_333);
 pub enum FpsCap {
     /// Follow the title's `SetFrameIntervalX` pacing (default 60 Hz).
     Title,
+    /// Cap pacing at 30 FPS (33.333 ms).
+    Fps30,
     /// Cap pacing at 60 FPS (16.667 ms).
     Fps60,
     /// Cap pacing at 120 FPS (8.333 ms).
@@ -46,6 +49,7 @@ impl FpsCap {
             2 => Some(Self::Fps60),
             3 => Some(Self::Fps120),
             4 => Some(Self::Uncapped),
+            5 => Some(Self::Fps30),
             _ => None,
         }
     }
@@ -56,12 +60,14 @@ impl FpsCap {
             Self::Fps60 => 2,
             Self::Fps120 => 3,
             Self::Uncapped => 4,
+            Self::Fps30 => 5,
         }
     }
 
     fn interval(self) -> Option<Duration> {
         match self {
             Self::Title | Self::Uncapped => None,
+            Self::Fps30 => Some(THIRTIETH),
             Self::Fps60 => Some(SIXTIETH),
             Self::Fps120 => Some(TWENTIETH),
         }
@@ -71,6 +77,7 @@ impl FpsCap {
     pub fn label(self) -> &'static str {
         match self {
             Self::Title => "cap=title",
+            Self::Fps30 => "cap=30",
             Self::Fps60 => "cap=60",
             Self::Fps120 => "cap=120",
             Self::Uncapped => "uncapped",
@@ -83,8 +90,10 @@ static CAP: AtomicU8 = AtomicU8::new(0);
 fn cap_from_env() -> FpsCap {
     if let Ok(val) = std::env::var("VICTORY_FPS_CAP") {
         match val.trim().to_ascii_lowercase().as_str() {
+            "30" => return FpsCap::Fps30,
             "60" => return FpsCap::Fps60,
             "120" => return FpsCap::Fps120,
+            "title" => return FpsCap::Title,
             "uncapped" | "0" | "off" | "none" => return FpsCap::Uncapped,
             _ => {}
         }
@@ -92,7 +101,7 @@ fn cap_from_env() -> FpsCap {
     if crate::switch::on("VICTORY_UNCAP_FPS") {
         FpsCap::Uncapped
     } else {
-        FpsCap::Title
+        FpsCap::Fps30
     }
 }
 

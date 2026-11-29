@@ -145,7 +145,7 @@ enum Command {
         /// macOS native host: no window; frames are presented to an offscreen layer.
         #[arg(long)]
         headless: bool,
-        /// Frame rate cap (60, 120, or uncapped).
+        /// Frame rate cap (30, 60, 120, or uncapped).
         #[arg(long, value_enum)]
         fps_cap: Option<FpsCap>,
         /// Arguments for the title, after `--` (it reads the whole command
@@ -159,6 +159,8 @@ enum Command {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum FpsCap {
+    #[value(name = "30")]
+    Fps30,
     #[value(name = "60")]
     Fps60,
     #[value(name = "120")]
@@ -435,6 +437,7 @@ fn main() -> Result<()> {
         } => {
             if let Some(cap) = fps_cap {
                 victory_gpu::frame::set_fps_cap(match cap {
+                    FpsCap::Fps30 => victory_gpu::frame::FpsCap::Fps30,
                     FpsCap::Fps60 => victory_gpu::frame::FpsCap::Fps60,
                     FpsCap::Fps120 => victory_gpu::frame::FpsCap::Fps120,
                     FpsCap::Uncapped => victory_gpu::frame::FpsCap::Uncapped,

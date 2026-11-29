@@ -1,10 +1,10 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--fps-cap 60|120|uncapped] <game folder or .exe>
+# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--fps-cap 30|60|120|uncapped] <game folder or .exe>
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
-#   --fps-cap CAP         frame rate cap: 60, 120, or uncapped (default: title pacing, or VICTORY_FPS_CAP / VICTORY_UNCAP_FPS)
+#   --fps-cap CAP         frame rate cap: 30, 60, 120, or uncapped (default: 30, or VICTORY_FPS_CAP / VICTORY_UNCAP_FPS)
 # Extra VICTORY_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
@@ -18,13 +18,13 @@ while [[ $# -gt 0 ]]; do
     --headless) headless=(--headless); shift ;;
     --fps-cap)
       case "${2:-}" in
-        60|120|uncapped) fps_cap=(--fps-cap "$2"); shift 2 ;;
-        *) echo "--fps-cap requires 60, 120, or uncapped" >&2; exit 2 ;;
+        30|60|120|uncapped) fps_cap=(--fps-cap "$2"); shift 2 ;;
+        *) echo "--fps-cap requires 30, 60, 120, or uncapped" >&2; exit 2 ;;
       esac ;;
     --fps-cap=*)
       case "${1#--fps-cap=}" in
-        60|120|uncapped) fps_cap=(--fps-cap "${1#--fps-cap=}"); shift ;;
-        *) echo "--fps-cap requires 60, 120, or uncapped" >&2; exit 2 ;;
+        30|60|120|uncapped) fps_cap=(--fps-cap "${1#--fps-cap=}"); shift ;;
+        *) echo "--fps-cap requires 30, 60, 120, or uncapped" >&2; exit 2 ;;
       esac ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
