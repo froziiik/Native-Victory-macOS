@@ -2936,9 +2936,7 @@ impl<B: PresentBackend> Title<B> {
             self.retire_gpu_epochs();
         }
         const COLD_HEAP_IDLE: u64 = 128;
-        const WARM_HEAP_IDLE: u64 = 16;
-        let (mut candidates, mut cold_heap, mut warm_heap, mut shown) =
-            (Vec::new(), Vec::new(), Vec::new(), 0);
+        let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
             let t = &self.textures[&key];
@@ -2954,13 +2952,9 @@ impl<B: PresentBackend> Title<B> {
                     && Rc::strong_count(&t.texture) <= 2
                     && self.retired_epoch > 0
                     && t.last_named_epoch < self.retired_epoch
+                    && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
                 {
-                    let idle = serial.saturating_sub(t.used);
-                    if idle >= COLD_HEAP_IDLE {
-                        cold_heap.push((key, t.host_bytes, t.used));
-                    } else if idle >= WARM_HEAP_IDLE {
-                        warm_heap.push((key, t.host_bytes, t.used));
-                    }
+                    cold_heap.push((key, t.host_bytes, t.used));
                 }
             }
         }
@@ -2969,20 +2963,12 @@ impl<B: PresentBackend> Title<B> {
             let low_water = self.budget.limit * 9 / 10;
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
-            let mut freed: u64 = to_evict
+            let freed_unshown: u64 = to_evict
                 .iter()
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
                 .sum();
-            if freed < target_free && !cold_heap.is_empty() {
-                let extra = choose_evictions(cold_heap, target_free - freed);
-                freed += extra
-                    .iter()
-                    .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
-                    .sum::<u64>();
-                to_evict.extend(extra);
-            }
-            if freed < over && !warm_heap.is_empty() {
-                to_evict.extend(choose_evictions(warm_heap, over - freed));
+            if freed_unshown < target_free && !cold_heap.is_empty() {
+                to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
             }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
