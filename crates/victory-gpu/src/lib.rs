@@ -92,6 +92,8 @@ pub use victory_metal::gfx::stop_gpu;
 /// The window's visibility, for its presents (`victory_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::present::set_window_hidden;
+/// Number of frames presented by the title so far.
+pub use queue::presented as presented_frames;
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,

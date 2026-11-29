@@ -77,7 +77,7 @@ stage_native_bundle() {
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>ScarlettMac Native</string>
+  <string>VIctory-macOS</string>
   <key>CFBundleExecutable</key>
   <string>victory</string>
   <key>CFBundleIdentifier</key>
@@ -85,7 +85,7 @@ stage_native_bundle() {
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>ScarlettMac Native</string>
+  <string>VIctory-macOS</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

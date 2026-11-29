@@ -1,5 +1,5 @@
 //! The window of the native macOS host: an `NSWindow` (1920x1080 content,
-//! "ScarlettMac Native | <console> (<commit>)") whose view is the `CAMetalLayer` the GPU presents
+//! "VIctory-macOS | <console> | <fps & frametime> | <commit>") whose view is the `CAMetalLayer` the GPU presents
 //! into, driven by an AppKit event loop on the process main thread while the title runs on its own
 //! threads. Closing the window ends the process.
 //!
@@ -71,15 +71,23 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
-/// Formats the window HUD title (`ScarlettMac Native | Series S (<commit>)`).
-fn window_title(console: victory_hle::console::Console, commit: &str) -> String {
+/// Formats the window HUD title (`VIctory-macOS | Series S | 60.0 FPS (16.7 ms) | <commit>`).
+fn window_title(
+    console: victory_hle::console::Console,
+    perf: Option<(f64, f64)>,
+    commit: &str,
+) -> String {
     let model = match console {
         victory_hle::console::Console::SeriesX => "Series X",
         victory_hle::console::Console::SeriesS => "Series S",
     };
+    let perf = match perf {
+        Some((fps, ms)) => format!("{fps:.1} FPS ({ms:.1} ms)"),
+        None => "-- FPS (-- ms)".to_string(),
+    };
     match commit {
-        "" | "unknown" => format!("ScarlettMac Native | {model}"),
-        short => format!("ScarlettMac Native | {model} ({short})"),
+        "" | "unknown" => format!("VIctory-macOS | {model} | {perf}"),
+        short => format!("VIctory-macOS | {model} | {perf} | {short}"),
     }
 }
 
@@ -96,7 +104,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let quit: Retained<AnyObject> = msg_send![
             msg_send![class!(NSMenuItem), alloc],
-            initWithTitle: &*NSString::from_str("Quit ScarlettMac Native"),
+            initWithTitle: &*NSString::from_str("Quit VIctory-macOS"),
             action: objc2::sel!(terminate:),
             keyEquivalent: &*NSString::from_str("q")
         ];
@@ -116,7 +124,7 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
             backing: 2usize,
             defer: Bool::NO
         ];
-        let title = window_title(victory_hle::console::current(), env!("VICTORY_GIT_COMMIT"));
+        let title = window_title(victory_hle::console::current(), None, env!("VICTORY_GIT_COMMIT"));
         let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
         // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen
         // Spaces so macOS Game Mode engages when the bundled host enters full screen (#533).
@@ -424,6 +432,11 @@ unsafe fn poll_controller() {
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
+    let console = victory_hle::console::current();
+    let commit = env!("VICTORY_GIT_COMMIT");
+    let mut last_sample = std::time::Instant::now();
+    let mut last_frames = victory_gpu::presented_frames();
+    let mut last_title = window_title(console, None, commit);
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -448,6 +461,27 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     victory_hle::modules::gameinput::release_live_pad();
                 } else {
                     poll_controller();
+                }
+                if last_sample.elapsed() >= std::time::Duration::from_millis(500) {
+                    let frames = victory_gpu::presented_frames();
+                    let now = std::time::Instant::now();
+                    let dt = now.duration_since(last_sample).as_secs_f64();
+                    let delta = frames.saturating_sub(last_frames);
+                    let perf = if frames == 0 {
+                        None
+                    } else if delta > 0 && dt > 0.0 {
+                        let fps = delta as f64 / dt;
+                        Some((fps, 1000.0 / fps))
+                    } else {
+                        Some((0.0, 0.0))
+                    };
+                    last_sample = now;
+                    last_frames = frames;
+                    let title = window_title(console, perf, commit);
+                    if title != last_title {
+                        let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
+                        last_title = title;
+                    }
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];
@@ -648,16 +682,16 @@ mod tests {
     fn window_title_includes_console_model_and_build_commit() {
         use victory_hle::console::Console;
         assert_eq!(
-            window_title(Console::SeriesS, "41d6563"),
-            "ScarlettMac Native | Series S (41d6563)"
+            window_title(Console::SeriesS, None, "41d6563"),
+            "VIctory-macOS | Series S | -- FPS (-- ms) | 41d6563"
         );
         assert_eq!(
-            window_title(Console::SeriesX, "41d6563"),
-            "ScarlettMac Native | Series X (41d6563)"
+            window_title(Console::SeriesX, Some((60.0, 16.6667)), "41d6563"),
+            "VIctory-macOS | Series X | 60.0 FPS (16.7 ms) | 41d6563"
         );
         assert_eq!(
-            window_title(Console::SeriesS, "unknown"),
-            "ScarlettMac Native | Series S"
+            window_title(Console::SeriesS, None, "unknown"),
+            "VIctory-macOS | Series S | -- FPS (-- ms)"
         );
     }
 }
