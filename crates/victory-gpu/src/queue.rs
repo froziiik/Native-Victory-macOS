@@ -688,8 +688,11 @@ extern "system" fn present(
         tracing::info!(frame, "PresentX");
     }
     #[cfg(target_os = "macos")]
-    if frame % 64 == 0 {
-        crate::native::glue::log_draw_counts(frame);
+    {
+        crate::native::glue::trace_world_fps(frame);
+        if frame % 64 == 0 {
+            crate::native::glue::log_draw_counts(frame);
+        }
     }
     #[cfg(windows)]
     account_frame(frame);

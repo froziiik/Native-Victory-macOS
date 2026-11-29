@@ -593,8 +593,23 @@ impl Metal {
                 .for_each(|(i, w)| p.add(i).write_volatile(*w));
         }
         let added_typed = matches!(keep, Some((_, _, Some(_))));
+        let mut refs = heap.refs.borrow_mut();
         let old = match keep {
             Some((r, can_write, tex_view)) => {
+                // Rewriting the view or range over the same allocation leaves its residency
+                // unchanged. Replace the retained view, then skip both allocation-count updates.
+                if let Some((old, old_can_write, old_tex_view)) = refs.get_mut(&index)
+                    && Retained::as_ptr(old) == Retained::as_ptr(&r)
+                    && *old_can_write == can_write
+                {
+                    let removed_typed = old_tex_view.is_some();
+                    *old_tex_view = tex_view;
+                    if added_typed != removed_typed {
+                        let n = heap.typed_views.get();
+                        heap.typed_views.set(if added_typed { n + 1 } else { n - 1 });
+                    }
+                    return;
+                }
                 let ptr = (&*r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
                 let mut counts = heap.alloc_counts.borrow_mut();
                 let (count, cw, _) = counts
@@ -613,10 +628,11 @@ impl Metal {
                 }
                 *count += 1;
                 drop(counts);
-                heap.refs.borrow_mut().insert(index, (r, can_write, tex_view))
+                refs.insert(index, (r, can_write, tex_view))
             }
-            None => heap.refs.borrow_mut().remove(&index),
+            None => refs.remove(&index),
         };
+        drop(refs);
         let removed_typed = matches!(old, Some((_, _, Some(_))));
         if added_typed != removed_typed {
             let n = heap.typed_views.get();
@@ -1796,7 +1812,7 @@ impl GraphicsBackend for Metal {
                 let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
-                    let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
+                    let enc = self.trace_enc.borrow().join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
                 let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo, timing.take());
@@ -2819,6 +2835,8 @@ impl Metal {
         if commits_traced() {
             let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
             tracing::warn!("cb commit #{serial} q{queue_id:x} t={:.3} {what} | {enc}", crate::metal::since_start());
+        } else if self.trace_fails {
+            self.trace_enc.borrow_mut().clear();
         }
     }
 

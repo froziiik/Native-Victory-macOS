@@ -250,9 +250,28 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    // The game can size its picture plane from the advertised mode. Let native benchmarks
+    // test the render cost of a smaller mode at the same refresh rate.
+    #[cfg(target_os = "macos")]
+    let (width, height) = {
+        static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| {
+            let mode = std::env::var("VICTORY_DISPLAY_MODE").ok();
+            if let Some((w, h)) = mode.as_deref().and_then(|v| v.split_once('x'))
+                && let (Ok(width), Ok(height)) = (w.parse::<u32>(), h.parse::<u32>())
+                && width > 0 && height > 0
+            {
+                tracing::info!(width, height, "native DXGI display mode override");
+                return (width, height);
+            }
+            (3840, 2160)
+        })
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (width, height) = (3840, 2160);
     let mode = Mode {
-        width: 3840,
-        height: 2160,
+        width,
+        height,
         refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive

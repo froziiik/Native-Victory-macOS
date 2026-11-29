@@ -30,6 +30,7 @@ thread_local! {
 /// mappings they were made over, the pool-table generation last verified against, when they were
 /// last used, and the buffer.
 type TitleAliases<Buf> = RefCell<HashMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>;
+const LARGE_ALIAS_BYTES: u64 = 16 << 20;
 
 /// Buffers in the host's own memory by `(start, key)`: their end and their wrap once made.
 type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), (u64, Option<Rc<Buf>>)>>;
@@ -41,6 +42,8 @@ pub struct NativeHost<B: GraphicsBackend> {
     buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
+    /// New small and large wraps since the alias cache was last trimmed.
+    new_aliases: Cell<[usize; 2]>,
     /// The pool table's mappings as [`Self::mapping_list`] last read them, and their generation.
     maps: RefCell<Option<(u64, Rc<[Mapping]>)>>,
     /// Pools released whose buffers went, not yet taken by [`Self::released_pools`].
@@ -315,6 +318,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             memory,
             buffers: RefCell::default(),
             aliases: RefCell::default(),
+            new_aliases: Cell::default(),
             released: RefCell::default(),
             followed: Cell::new(0),
             maps: RefCell::default(),
@@ -504,9 +508,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// their instances through a heap view of 174 MB whose pages the title mapped from scattered
     /// pool pages (#258); the null view gave them zeros. A wrap is reused while the mappings under
     /// it are the same ([`PoolTable::signature`]), made again when they change; every wrap a heap
-    /// entry shows is kept, plus up to 1024 small wraps (`< 16 MiB`, e.g. multi-page vertex/index
-    /// buffers) and 64 large wraps (`>= 16 MiB`), and those over a released pool's pages are
-    /// dropped. A range with a gap stays the null view. A wrap keeps
+    /// entry shows is kept. The cache trims unused wraps in batches toward 1024 small wraps
+    /// (`< 16 MiB`, e.g. multi-page vertex/index buffers) and 64 large wraps (`>= 16 MiB`).
+    /// It drops wraps over released pools' pages. A range with a gap stays the null view. A wrap keeps
     /// the physical pages it was made over, so the heap entries that show one are mirrored again
     /// when the title's mappings under them change ([`Self::follow_title_pages`]).
     // shortcut: a range partly unmapped is the null view as a whole (zeros), where a reserved
@@ -514,9 +518,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
     // its own with zero pages in the holes if a title reads a view it maps sparsely.
     fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
         // Wraps kept for reuse: the heap entries that show one keep it alive themselves.
-        const KEPT_SMALL: usize = 1024;
-        const KEPT_LARGE: usize = 64;
-        const LARGE_BYTES: u64 = 16 << 20;
         static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (base, end) = Self::alias_range(addr, len)?;
         let generation = self.memory.generation();
@@ -554,7 +555,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         #[cfg(not(target_os = "macos"))]
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
-        let before = (len >= LARGE_BYTES).then(measure);
+        let before = (len >= LARGE_ALIAS_BYTES).then(measure);
         let buf = Rc::new(self.backend.wrap_title_memory(base as *mut u8, (end - base) as usize).ok()?);
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -563,46 +564,55 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 tracing::info!(addr = format!("{addr:#x}"), len, signature = format!("{sig:#x}"), footprint_before = before.0, footprint_after = after.0, metal_before = before.1, metal_after = after.1, "a large buffer view wraps the title's own pages");
             }
         }
-        let large = end - base >= LARGE_BYTES;
-        let mut aliases = self.aliases.borrow_mut();
-        let over = if large {
-            aliases.keys().filter(|&&(b, e)| e - b >= LARGE_BYTES).count() >= KEPT_LARGE
-        } else {
-            aliases.len() >= KEPT_SMALL
-        };
-        if over {
-            // Only a wrap no heap entry shows goes: one that is shown would be made again, and the
-            // entry's copy would stay alive beside it.
-            let shown: std::collections::HashSet<(u64, u64, u64)> = self
-                .heaps
-                .borrow()
-                .iter()
-                .flat_map(|h| {
-                    h.title_views
-                        .borrow()
-                        .values()
-                        .filter_map(|&(a, l, s)| Some((Self::alias_range(a, l)?, s?)))
-                        .map(|((b, e), s)| (b, e, s))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            if let Some(&oldest) = aliases
-                .iter()
-                .filter(|&(&(b, e), &(s, _, _, _))| {
-                    (e - b >= LARGE_BYTES) == large && !shown.contains(&(b, e, s))
-                })
-                .min_by_key(|(_, (_, _, used, _))| *used)
-                .map(|(k, _)| k)
-            {
-                aliases.remove(&oldest);
-            }
-        }
-        aliases.insert((base, end), (sig, generation, now, buf.clone()));
+        self.prune_aliases(end - base >= LARGE_ALIAS_BYTES);
+        self.aliases.borrow_mut().insert((base, end), (sig, generation, now, buf.clone()));
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view not linear in its pool reads the title's own mapping (first time)");
         });
         Some((buf, addr as *const u8, sig))
+    }
+
+    /// Reclaim unused wraps in batches. A stream of new views can miss on every descriptor
+    /// write, so walking every heap's live views for each cache miss is quadratic.
+    fn prune_aliases(&self, large: bool) {
+        const LIMITS: [usize; 2] = [1024, 64];
+        const BATCH: [usize; 2] = [128, 4];
+        let mut new = self.new_aliases.get();
+        new[usize::from(large)] += 1;
+        if new[0] < BATCH[0] && new[1] < BATCH[1] {
+            self.new_aliases.set(new);
+            return;
+        }
+        self.new_aliases.set([0; 2]);
+        let mut aliases = self.aliases.borrow_mut();
+        let mut counts = [0usize; 2];
+        for &(base, end) in aliases.keys() {
+            counts[usize::from(end - base >= LARGE_ALIAS_BYTES)] += 1;
+        }
+        if counts[0] < LIMITS[0] && counts[1] < LIMITS[1] {
+            return;
+        }
+        // Keep any wrap already named by a descriptor so other descriptors can reuse it.
+        let mut shown = std::collections::HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            shown.extend(heap.title_views.borrow().values().filter_map(|&(addr, len, sig)| {
+                Some((Self::alias_range(addr, len)?, sig?))
+            }));
+        }
+        let mut unused = [Vec::new(), Vec::new()];
+        for (&range, &(sig, _, used, _)) in aliases.iter() {
+            if !shown.contains(&(range, sig)) {
+                unused[usize::from(range.1 - range.0 >= LARGE_ALIAS_BYTES)].push((used, range));
+            }
+        }
+        for (class, unused) in unused.iter_mut().enumerate() {
+            unused.sort_unstable();
+            let excess = counts[class].saturating_sub(LIMITS[class] - 1);
+            for (_, range) in unused.iter().take(excess) {
+                aliases.remove(range);
+            }
+        }
     }
 
     /// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the
@@ -1652,9 +1662,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         B: 'a,
     {
         use crate::descriptor::View;
-        let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        let mut records = Vec::new();
-        let mut parsed: Vec<[u32; 3]> = Vec::new();
+        let mut tables = Vec::new();
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -1663,41 +1671,67 @@ impl<B: GraphicsBackend> NativeHost<B> {
             };
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
-                let span = Self::table_span(h, slot, *at, binding);
-                if h.kind != HeapKind::Resource || !tables.insert((h.start, span.clone())) {
-                    continue;
-                }
-                let step = Self::step(h.kind) as usize;
-                records.resize(span.len() * step, 0);
-                if !super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut records) {
-                    continue;
-                }
-                parsed.clear();
-                for record in records.chunks(step) {
-                    if record[..12] == [0; 12] {
-                        continue;
+                if h.kind == HeapKind::Resource {
+                    let span = Self::table_span(h, slot, *at, binding);
+                    if !span.is_empty() {
+                        tables.push((h.start, span.start, span.end));
                     }
-                    parsed.push([
-                        u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
-                        u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
-                        u32::from_le_bytes(record[8..12].try_into().expect("4 bytes")),
-                    ]);
-                }
-                if !parsed.is_empty() {
-                    crate::descriptor::with_views(&parsed, |v| match v {
-                        View::Shader(r, _) | View::Unordered(r, ..) => {
-                            named.insert(*r);
-                        }
-                        View::Placed(_, res, d) => {
-                            named.insert(super::textures::placed_key(
-                                u64::from(d[10]) | u64::from(d[11]) << 32,
-                                res,
-                            ));
-                        }
-                        _ => {}
-                    });
                 }
             }
+        }
+        tables.sort_unstable();
+        tables.dedup();
+        let mut named = std::collections::HashSet::new();
+        let mut records = Vec::new();
+        let mut parsed = Vec::new();
+        let step = Self::step(HeapKind::Resource) as usize;
+        let mut scan = |heap: u64, start: usize, end: usize| {
+            records.resize((end - start) * step, 0);
+            if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
+                return false;
+            }
+            parsed.clear();
+            for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
+                parsed.push([
+                    u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
+                    u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
+                    u32::from_le_bytes(record[8..12].try_into().expect("4 bytes")),
+                ]);
+            }
+            if !parsed.is_empty() {
+                crate::descriptor::with_views(&parsed, |v| match v {
+                    View::Shader(r, _) | View::Unordered(r, ..) => {
+                        named.insert(*r);
+                    }
+                    View::Placed(_, res, d) => {
+                        named.insert(super::textures::placed_key(
+                            u64::from(d[10]) | u64::from(d[11]) << 32,
+                            res,
+                        ));
+                    }
+                    _ => {}
+                });
+            }
+            true
+        };
+        let mut first = 0;
+        while let Some(&(heap, start, mut end)) = tables.get(first) {
+            let mut next = first + 1;
+            // Overlapping tables across shaders may have different lengths but name the same
+            // entries. Read their union once, falling back to each table if a page is unmapped.
+            while let Some(&(next_heap, next_start, next_end)) = tables.get(next) {
+                if next_heap != heap || next_start > end {
+                    break;
+                }
+                end = end.max(next_end);
+                next += 1;
+            }
+            if !scan(heap, start, end) && next > first + 1 {
+                for &(heap, start, end) in &tables[first..next] {
+                    scan(heap, start, end);
+                }
+            }
+            first = next;
         }
         named
     }
@@ -3527,6 +3561,29 @@ mod tests {
         assert_eq!(table_check_count(1, Some(&vs), 16), 16);
         assert_eq!(table_check_count(2, Some(&vs), 16), 30);
         assert_eq!(table_check_count(3, Some(&vs), 16), 19);
+    }
+
+    #[test]
+    fn alias_pruning_keeps_the_wrap_a_descriptor_shows() {
+        const PAGE: u64 = 1 << 14;
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        heap.title_views.borrow_mut().insert(0, (PAGE, PAGE, Some(1)));
+        {
+            let mut aliases = h.aliases.borrow_mut();
+            for i in 1..=1030 {
+                let base = i * PAGE;
+                aliases.insert((base, base + PAGE), (i, 1, i, Rc::new(base as usize)));
+            }
+        }
+        for _ in 0..128 {
+            h.prune_aliases(false);
+        }
+        let aliases = h.aliases.borrow();
+        assert_eq!(aliases.len(), 1023);
+        assert!(aliases.contains_key(&(PAGE, 2 * PAGE)));
+        assert!(!aliases.contains_key(&(2 * PAGE, 3 * PAGE)));
+        assert!(aliases.contains_key(&(1030 * PAGE, 1031 * PAGE)));
     }
 
     /// The mappings are read from the pool table once per generation, not at every root view.

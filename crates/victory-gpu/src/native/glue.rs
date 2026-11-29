@@ -13,7 +13,7 @@ use super::state::Graphics;
 use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use victory_backend::resources::HeapKind;
 use victory_metal::metal::Metal;
@@ -271,8 +271,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
     let unlocked = !cfg!(test);
-    // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
-    // under the title lock, once here and once for the submission below.
+    // The lists' snapshots hold `Rc`s the recording threads share: take and consume them under
+    // the title lock, reusing the snapshot if it was needed to find textures before the sync.
     let segments = |t: &MetalTitle| {
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
@@ -282,10 +282,13 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         segments
     };
     let mut named = Default::default();
+    let mut prepared_segments = None;
     if unlocked {
         let jobs = with_title(|t| {
             if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
+                let snapshot = segments(t);
+                named = t.keep_named(snapshot.iter().map(|(l, _)| l));
+                prepared_segments = Some(snapshot);
             }
             t.sync_jobs()
         })
@@ -297,6 +300,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     }
     with_title(|t| {
+        let snapshot = prepared_segments.take();
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
         let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
@@ -307,7 +311,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.let_named_go(named);
             return;
         }
-        let segments = segments(t);
+        let segments = snapshot.unwrap_or_else(|| segments(t));
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -1617,6 +1621,25 @@ pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
         DROPPED.load(Ordering::Relaxed),
         NO_TEXTURE.load(Ordering::Relaxed),
     )
+}
+
+/// Log each present after the first with 500 recorded draws, the same world-entry heuristic
+/// as the pass trace. This gives benchmark timing even if a run presents fewer than 64 frames
+/// in the world.
+pub(crate) fn trace_world_fps(frame: u64) {
+    if !env_set!("VICTORY_TRACE_WORLD_FPS") {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static WORLD: OnceLock<u64> = OnceLock::new();
+    let recorded = RECORDED.load(Ordering::Relaxed);
+    let draws = recorded.saturating_sub(LAST.swap(recorded, Ordering::Relaxed));
+    if draws >= 500 && WORLD.get().is_none() && WORLD.set(frame).is_ok() {
+        tracing::info!(frame, draws, "the world's first frame");
+    }
+    if WORLD.get().is_some() {
+        tracing::info!(frame, draws, "native world present");
+    }
 }
 
 /// The frame log's line of native draw counters, and the commands dropped by kind (kept out of
