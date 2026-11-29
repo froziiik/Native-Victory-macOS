@@ -3293,7 +3293,20 @@ impl Metal {
         if !dispatches.iter().any(runs) {
             return Ok(());
         }
-        let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        // VICTORY_CONCURRENT_COMPUTE=1 (experiment): a concurrent encoder, with a barrier wherever
+        // the pipeline changes and around every indirect dispatch, so only back-to-back dispatches
+        // of one pipeline may overlap. A serial encoder makes each wait for the one before: a
+        // world frame's chains of hundreds of tiny dispatches leave the GPU mostly idle.
+        // Guess: back-to-back dispatches of one pipeline in a pass do not read what each other
+        // write (per-object work); the title's own barriers are not followed yet.
+        let concurrent = std::env::var_os("VICTORY_CONCURRENT_COMPUTE").is_some_and(|v| v == "1");
+        let e = if concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or("no compute encoder")?;
+        let mut previous: Option<(usize, bool)> = None;
         let t0 = match timing.as_mut() {
             Some(t) => {
                 let ds: Vec<_> = dispatches.iter().filter(|d| runs(d)).collect();
@@ -3342,6 +3355,14 @@ impl Metal {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
                 let name = self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
                 self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, 3));
+            }
+            if concurrent {
+                let pipe = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                let indirect = d.indirect.is_some();
+                if previous.is_some_and(|(p, was_indirect)| p != pipe || was_indirect || indirect) {
+                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                }
+                previous = Some((pipe, indirect));
             }
             e.setComputePipelineState(&d.pipeline.0);
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {

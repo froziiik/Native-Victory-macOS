@@ -223,6 +223,9 @@ pub struct Title<B: PresentBackend> {
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
     pub(super) hot_cursor: usize,
+    /// The frame the texture probes last ran in and the time they took in it
+    /// (`VICTORY_PROBE_PER_FRAME`).
+    pub(super) probe_frame: (u64, std::time::Duration),
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
     pub(super) blank_cursor: usize,
@@ -305,6 +308,7 @@ impl<B: PresentBackend> Title<B> {
             sync_serial: 0,
             hot_keys: Vec::new(),
             hot_cursor: 0,
+            probe_frame: (u64::MAX, std::time::Duration::ZERO),
             blank_keys: Vec::new(),
             blank_cursor: 0,
             probe_buf: Vec::new(),

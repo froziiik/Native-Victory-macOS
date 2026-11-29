@@ -456,17 +456,9 @@ struct Level {
     slice_pitch: usize,
 }
 
-/// Hashes title memory: on the rayon pool when there is a lot of it, so a big texture's sync
-/// does not serialize on one core while the others idle.
-fn hash_of(bytes: &[u8]) -> blake3::Hash {
-    const PARALLEL: usize = 1 << 20;
-    if bytes.len() >= PARALLEL {
-        let mut h = blake3::Hasher::new();
-        h.update_rayon(bytes);
-        h.finalize()
-    } else {
-        blake3::hash(bytes)
-    }
+/// Hashes title memory with the fast non-cryptographic content hash (`content_hash`).
+fn hash_of(bytes: &[u8]) -> crate::native::content_hash::Hash {
+    crate::native::content_hash::hash(bytes)
 }
 
 fn is_all_zero(bytes: &[u8]) -> bool {
@@ -740,7 +732,7 @@ struct Watch {
     /// What a submission read, the host texture holds: the scanner does not report it again (it
     /// used to report every new texture and every write a probe had caught already, and each
     /// report is the whole texture read once more).
-    seen: HashMap<usize, blake3::Hash>,
+    seen: HashMap<usize, crate::native::content_hash::Hash>,
     /// Textures whose last whole read met an unmapped or protected range (fine mips not mapped yet).
     partial: std::collections::HashSet<usize>,
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
@@ -758,7 +750,7 @@ struct Watch {
 /// A scanner-read texture's memory ([`Watch::stashed`]).
 struct Stashed {
     bytes: Vec<u8>,
-    hash: blake3::Hash,
+    hash: crate::native::content_hash::Hash,
     unreadable: bool,
 }
 
@@ -805,10 +797,10 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
 struct Scanned {
     key: usize,
     entry: (usize, usize, bool, u64),
-    hash: blake3::Hash,
+    hash: crate::native::content_hash::Hash,
     unreadable: bool,
     target: bool,
-    state: (Option<blake3::Hash>, u64),
+    state: (Option<crate::native::content_hash::Hash>, u64),
     /// Whether the bytes are worth handing to the submission (small enough to stash).
     keep: bool,
     /// The bytes read, when the texture is big or `keep`.
@@ -852,7 +844,7 @@ fn scan_one(
         if big || keep {
             whole.reserve(size);
         }
-        let mut h = blake3::Hasher::new();
+        let mut h = crate::native::content_hash::Hasher::new();
         let unreadable = if big {
             whole.resize(size, 0);
             read_into(pool.as_deref(), at, &mut whole, was_partial)
@@ -950,7 +942,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
     /// The hash of the memory last uploaded; `None` for targets and before the first upload.
-    last: Option<blake3::Hash>,
+    last: Option<crate::native::content_hash::Hash>,
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
@@ -961,7 +953,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// rather than left to the scanner (0: cold), and the hash of its samples when it was last
     /// read whole (a probe that reads others reports a write).
     hot_until: u64,
-    probe: Option<blake3::Hash>,
+    probe: Option<crate::native::content_hash::Hash>,
     /// Whether its last write showed in the sampled probe (a movie's planes, a streamed texture:
     /// written whole): then it is read whole only every `WHOLE_EVERY` probes (backing off across
     /// consecutive unchanged whole checks), and probes skipped since. Set at each upload
@@ -1105,8 +1097,8 @@ fn probe_hash(
     whole: bool,
     known_partial: bool,
     scratch: &mut Vec<u8>,
-) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
+) -> crate::native::content_hash::Hash {
+    let mut hasher = crate::native::content_hash::Hasher::new();
     probe_read(memory, at, size, layout, whole, known_partial, scratch, |b| {
         hasher.update(b);
     });
@@ -2238,12 +2230,25 @@ impl<B: PresentBackend> Title<B> {
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
         let started = std::time::Instant::now();
+        // `VICTORY_PROBE_PER_FRAME=1`: the probes' time is a budget per presented frame (two of
+        // `PROBE_BUDGET`, one a round) instead of per submission (about 17 a world frame).
+        let budget = match budget {
+            Some(b) if env_set!("VICTORY_PROBE_PER_FRAME") => {
+                let frame = crate::frame::current();
+                if self.probe_frame.0 != frame {
+                    self.probe_frame = (frame, std::time::Duration::ZERO);
+                }
+                Some(b.saturating_sub(self.probe_frame.1 / 2))
+            }
+            b => b,
+        };
         let until = budget.map(|budget| started + budget);
         probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
         let hot = std::time::Instant::now();
         let until = budget.map(|budget| hot + budget);
         probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty);
+        self.probe_frame.1 += started.elapsed();
         phase(3, started);
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log();
@@ -2497,7 +2502,7 @@ pub(super) struct Job {
     dimension: Dimension,
     layout: Layout,
     /// The hash of what the host texture holds: memory that still hashes to it is not detiled.
-    last: Option<blake3::Hash>,
+    last: Option<crate::native::content_hash::Hash>,
     uploaded_mips: u32,
     /// Whether an earlier whole read met an unmapped or protected range.
     partial: bool,
@@ -2514,9 +2519,9 @@ struct Ready {
     key: usize,
     serial: u64,
     bytes: usize,
-    hash: blake3::Hash,
+    hash: crate::native::content_hash::Hash,
     /// What a sampled probe of that memory hashes to ([`probe_hash`]).
-    probe: blake3::Hash,
+    probe: crate::native::content_hash::Hash,
     /// Some of it could not be read (and counts as zeros).
     unreadable: bool,
     /// All zeros.
@@ -3110,15 +3115,14 @@ mod tests {
     }
 
     #[test]
-    fn hash_of_matches_blake3_across_the_parallel_threshold() {
-        // Sizes straddling the 1 MiB rayon cutoff, including empty and odd tails.
+    fn hash_of_matches_content_hash_across_sizes() {
         let sizes = [
             0usize, 1, 63, 64, 65, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, (1 << 20) + 63,
             (1 << 20) * 3 + 7,
         ];
         for size in sizes {
             let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            assert_eq!(hash_of(&bytes), blake3::hash(&bytes), "size {size}");
+            assert_eq!(hash_of(&bytes), crate::native::content_hash::hash(&bytes), "size {size}");
         }
     }
 
@@ -3144,7 +3148,7 @@ mod tests {
         watch_in(watched, |w| std::mem::take(&mut w.dirty))
     }
 
-    fn seen(watched: &Watched) -> HashMap<usize, blake3::Hash> {
+    fn seen(watched: &Watched) -> HashMap<usize, crate::native::content_hash::Hash> {
         watch_in(watched, |w| w.seen.clone())
     }
 
@@ -3159,7 +3163,7 @@ mod tests {
 
         watch_in(&w, |w| w.entries.remove(&1));
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w), HashMap::from([(2, blake3::hash(&bytes))]));
+        assert_eq!(seen(&w), HashMap::from([(2, crate::native::content_hash::hash(&bytes))]));
 
         watch_in(&w, |w| w.entries.insert(1, entry));
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -3170,11 +3174,11 @@ mod tests {
         let mut bytes = [3u8];
         let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), true, 0))]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], crate::native::content_hash::hash(&bytes));
 
         bytes[0] = 4;
         assert_eq!(dirty_this_round(&w), [1].into());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], crate::native::content_hash::hash(&bytes));
     }
 
     /// What a submission read whole is what the scanner compares with: it reports the write after
@@ -3186,7 +3190,7 @@ mod tests {
         assert_eq!(dirty_this_round(&w), [1].into());
         bytes[0] = 4;
         // A submission read it meanwhile (`sync_apply`).
-        watch_in(&w, |w| w.seen.insert(1, blake3::hash(&bytes)));
+        watch_in(&w, |w| w.seen.insert(1, crate::native::content_hash::hash(&bytes)));
         assert!(dirty_this_round(&w).is_empty());
         bytes[0] = 5;
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -3202,7 +3206,7 @@ mod tests {
         let (old, new) = (entry(0), entry(1));
         let w = watched([(1, old)]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], crate::native::content_hash::hash(&bytes));
 
         // Released and made again between two rounds, its memory holding something else by then.
         watch_in(&w, |w| {
@@ -3211,7 +3215,7 @@ mod tests {
         });
         bytes[0] = 6;
         assert!(dirty_this_round(&w).is_empty(), "the new texture's first sight is not a change");
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], crate::native::content_hash::hash(&bytes));
         bytes[0] = 7;
         assert_eq!(dirty_this_round(&w), [1].into(), "a write into it after that is");
     }
@@ -3377,7 +3381,7 @@ mod tests {
         let mut scratch = vec![0xff; expected.len()];
         assert_eq!(
             probe_hash(None, start as usize, expected.len(), None, true, false, &mut scratch),
-            blake3::hash(&expected)
+            crate::native::content_hash::hash(&expected)
         );
     }
 
@@ -3640,7 +3644,7 @@ mod tests {
                 size: mem.len(),
             },
             serial: 1,
-            last: Some(blake3::hash(&mem)),
+            last: Some(crate::native::content_hash::hash(&mem)),
             uploads: 2,
             uploaded_mips: u32::MAX,
             hot_until,
@@ -3871,7 +3875,7 @@ mod tests {
             (s.bytes, s.hash, s.unreadable)
         });
         assert_eq!(bytes_out, bytes);
-        assert_eq!(hash, blake3::hash(&bytes));
+        assert_eq!(hash, crate::native::content_hash::hash(&bytes));
         assert!(!unreadable);
         assert_eq!(watch_in(&w, |w| w.stashed_bytes), 0);
 
@@ -3921,7 +3925,7 @@ mod tests {
         .unwrap()
     }
 
-    fn job_with(memory: usize, size: usize, last: Option<blake3::Hash>, stashed: Option<Stashed>) -> Job {
+    fn job_with(memory: usize, size: usize, last: Option<crate::native::content_hash::Hash>, stashed: Option<Stashed>) -> Job {
         Job {
             key: 1,
             serial: 0,
@@ -3944,7 +3948,7 @@ mod tests {
         // The memory address is bogus: any read would fail, so getting the stashed content's
         // hash out proves no read happened.
         let bytes = vec![0xABu8; 64];
-        let hash = blake3::hash(&bytes);
+        let hash = crate::native::content_hash::hash(&bytes);
         let job = job_with(0xdead_beef, bytes.len(), None, Some(Stashed { bytes, hash, unreadable: false }));
         let mut tiled = Vec::new();
         let r = job.read(&mut tiled);
@@ -3958,7 +3962,7 @@ mod tests {
     #[test]
     fn a_job_with_unreadable_stash_reads_memory_instead() {
         let bytes = vec![1u8; 64];
-        let job = job_with(0xdead_beef, bytes.len(), None, Some(Stashed { bytes, hash: blake3::hash(&[1u8; 64]), unreadable: true }));
+        let job = job_with(0xdead_beef, bytes.len(), None, Some(Stashed { bytes, hash: crate::native::content_hash::hash(&[1u8; 64]), unreadable: true }));
         let mut tiled = Vec::new();
         let r = job.read(&mut tiled);
         // The bogus address read fails: unreadable, zeros counted.
@@ -3968,7 +3972,7 @@ mod tests {
     #[test]
     fn a_blank_stashed_texture_needs_no_detile() {
         let bytes = vec![0u8; 64];
-        let hash = blake3::hash(&bytes);
+        let hash = crate::native::content_hash::hash(&bytes);
         let job = job_with(0xdead_beef, bytes.len(), None, Some(Stashed { bytes, hash, unreadable: false }));
         let mut tiled = Vec::new();
         let r = job.read(&mut tiled);

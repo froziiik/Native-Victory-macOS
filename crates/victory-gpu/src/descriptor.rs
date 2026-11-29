@@ -635,7 +635,19 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    view_of_words(words)
+}
+
+/// The view encoded in the 12-byte descriptor slot `record`, if one is (and its resource is alive).
+pub(crate) fn view_of_record(record: [u8; 12]) -> Option<View> {
+    let words = std::array::from_fn(|i| {
+        u32::from_le_bytes(record[4 * i..][..4].try_into().expect("4 bytes"))
+    });
+    view_of_words(words)
+}
+
+fn view_of_words([tag, i, generation]: [u32; 3]) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
     (tag == VIEW_TAG && *current == generation).then(|| view.clone())

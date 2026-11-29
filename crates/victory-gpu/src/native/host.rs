@@ -1398,7 +1398,23 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
-        let view = crate::descriptor::view(handle);
+        let (pool_gen, res_gen) = (self.memory.generation(), self.resources_epoch.get());
+        self.mirror_record(&heap, index, handle, record_at(handle), pool_gen, res_gen)
+    }
+
+    /// [`Self::mirror`] of entry `index` of `heap` holding `record`, read at memory generation
+    /// `pool_gen` and resource epoch `res_gen`, without a heap search or a second read of the
+    /// entry.
+    fn mirror_record(
+        &self,
+        heap: &Rc<NativeHeap<B>>,
+        index: usize,
+        handle: u64,
+        record: [u8; 12],
+        pool_gen: u64,
+        res_gen: u64,
+    ) -> Result<bool, String> {
+        let view = crate::descriptor::view_of_record(record);
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
@@ -1440,9 +1456,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 heap.shows(index, None);
             }
             Decoded::Buffer { addr, size } => {
-                // Read before resolving: a pool mapped by a title thread after a failed resolve
-                // must bump past these, so the entry is retried.
-                let (pool_gen, res_gen) = (self.memory.generation(), self.resources_epoch.get());
                 let alias = || self.title_alias(addr, u64::from(size)).map(|(b, p, sig)| (b, p, Some(sig)));
                 let found = self.resolve(addr, u64::from(size)).map(|(b, p)| (b, p, None));
                 let (buf, ptr) = match found.map_or_else(|e| alias().ok_or(e), Ok) {
@@ -1484,7 +1497,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         heap.pending_mirror.borrow_mut().insert(
                             index,
                             (
-                                record_at(handle),
+                                record,
                                 pool_gen,
                                 res_gen,
                             ),
@@ -1564,7 +1577,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         drop(resources);
         heap.pending_mirror.borrow_mut().remove(&index);
-        heap.mirrored.borrow_mut().insert(index, record_at(handle));
+        heap.mirrored.borrow_mut().insert(index, record);
         for h in remirror {
             if h != handle {
                 let _ = self.mirror(h);
@@ -1804,7 +1817,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 let handle = h.start + (index * step) as u64;
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
-                match self.mirror(handle) {
+                // The entry's record was read with the span above: no second read or heap search.
+                match self.mirror_record(h, index, handle, record, pool_gen, res_gen) {
                     Ok(true) => {}
                     Ok(false) => {
                         h.pending_mirror
@@ -3620,5 +3634,52 @@ mod tests {
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
         assert!(h.maps.borrow().is_none());
+    }
+
+    /// A table check mirrors the record its span read gave. If the title rewrote the entry after
+    /// that read (so the entry was built from a stale record), `mirrored` remembers the stale
+    /// record, and the next check sees the new one and rebuilds the entry from it.
+    #[test]
+    fn an_entry_mirrored_from_a_stale_record_is_rebuilt_at_the_next_check() {
+        use victory_backend::resources::TextureDesc;
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let (a, b) = (
+            Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1)),
+            Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 2, 2)),
+        );
+        let (key_a, key_b) = (Rc::as_ptr(&a) as usize, Rc::as_ptr(&b) as usize);
+        h.register_texture(key_a, &a);
+        h.register_texture(key_b, &b);
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+        let write = |key| {
+            crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), handle);
+        };
+        write(key_a);
+        let stale = record_at(handle);
+        let (memory, epoch) = (h.memory.generation(), h.resources_epoch.get());
+        // The title writes another view after the check read the span ...
+        write(key_b);
+        // ... and the check mirrors the record it read.
+        assert!(h.mirror_record(&heap, 0, handle, stale, memory, epoch).unwrap());
+        assert_eq!(heap.mirrored.borrow().get(&0).copied(), Some(stale));
+        assert!(heap.shows_texture(key_a), "built from the record the check read");
+        assert!(!heap.shows_texture(key_b));
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let mut remirrored = std::collections::HashSet::new();
+        let mut span_buf = Vec::new();
+        h.remirror_tables(&roots, None, &mut remirrored, &mut span_buf);
+        assert!(heap.shows_texture(key_b), "the next check follows the new record");
+        assert!(!heap.shows_texture(key_a));
+        remirrored.clear();
+        h.remirror_tables(&roots, None, &mut remirrored, &mut span_buf);
+        assert_eq!(
+            heap.mirrored.borrow().get(&0).copied(),
+            Some(record_at(handle)),
+            "and is current after that"
+        );
+        crate::descriptor::forget(key_a);
+        crate::descriptor::forget(key_b);
     }
 }
