@@ -640,3 +640,40 @@ fn a_vccz_branch_on_exec_and_a_mask_reads_the_half_not_the_wave() {
         assert_eq!(l.barriers, 0, "no exchange means no barrier (lanes={lanes})");
     }
 }
+
+#[test]
+fn a_provably_empty_mask_needs_no_exchange_in_a_lane_branch() {
+    // Inside a divergent branch, `s_xor_b64 s[4:5], exec, exec` is identically
+    // empty, so reading its dwords needs no cross-wave exchange.
+    let make = |op| {
+        vec![
+            0x7D88_008A, // v_cmp_gt_u32_e32 vcc, 10, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0006, // s_cbranch_execz 6
+            op,
+            0x7E0A_0204, // v_mov_b32 v5, s4
+            0x7E0C_0205, // v_mov_b32 v6, s5
+            0x380A_0D05, // v_or_b32 v5, v5, v6
+            0xD834_0000,
+            0x0000_0500, // ds_write_b32 v0, v5
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ]
+    };
+    let xor_words = make(0x8984_7E7E); // s_xor_b64 s[4:5], exec, exec
+    let l = lowered(&xor_words, 128, true, true).expect("empty mask lowers");
+    assert_eq!(l.wave_size, Some(32));
+    assert!(!l.exchanges, "an empty mask needs no exchange");
+    assert_eq!(l.barriers, 0, "an empty mask needs no barrier");
+
+    // By contrast, `s_or_b64 s[4:5], exec, exec` still depends on the wave's
+    // active lanes and is refused in a two-wave group.
+    let or_words = make(0x8884_7E7E); // s_or_b64 s[4:5], exec, exec
+    let r = lowered(&or_words, 128, true, true);
+    assert!(
+        matches!(r, Err(crate::ShaderError::Unsupported { what, .. }) if what == lower::DIVERGENT_EXCHANGE),
+        "expected {} for dynamic mask in a two-wave group, got {:?}",
+        lower::DIVERGENT_EXCHANGE,
+        r.err()
+    );
+}
