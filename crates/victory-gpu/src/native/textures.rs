@@ -2936,6 +2936,7 @@ impl<B: PresentBackend> Title<B> {
             self.retire_gpu_epochs();
         }
         const COLD_HEAP_IDLE: u64 = 128;
+        const WARM_HEAP_IDLE: u64 = 16;
         let (mut candidates, mut cold_heap, mut warm_heap, mut shown) =
             (Vec::new(), Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
@@ -2954,9 +2955,10 @@ impl<B: PresentBackend> Title<B> {
                     && self.retired_epoch > 0
                     && t.last_named_epoch < self.retired_epoch
                 {
-                    if serial.saturating_sub(t.used) >= COLD_HEAP_IDLE {
+                    let idle = serial.saturating_sub(t.used);
+                    if idle >= COLD_HEAP_IDLE {
                         cold_heap.push((key, t.host_bytes, t.used));
-                    } else {
+                    } else if idle >= WARM_HEAP_IDLE {
                         warm_heap.push((key, t.host_bytes, t.used));
                     }
                 }

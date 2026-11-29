@@ -3153,28 +3153,35 @@ fn warm_retired_heap_shown_texture_is_evicted_when_over_budget_limit() {
     let active = budget_texture(&mut t, &pool, 0x4000, 0, 0x52);
     t.sync_textures();
 
-    let records = [0u32; 8 * 2];
+    // `warm` was used 20 submissions ago (`WARM_HEAP_IDLE <= idle < COLD_HEAP_IDLE`), so it is
+    // evicted when over `limit`, while `fresh` (`idle < WARM_HEAP_IDLE`) is spared.
+    let fresh = budget_texture(&mut t, &pool, 0x8000, 0, 0x53);
+    t.sync_textures();
+    let records = [0u32; 8 * 3];
     let start = records.as_ptr() as u64;
-    let _heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let _heap = t.host.heap(HeapKind::Resource, start, 3).unwrap();
     let mut srv = [0u32; 10];
     (srv[0], srv[1], srv[5]) = (28, 4, 1);
     crate::descriptor::create_srv(std::ptr::null(), warm as _, &srv, start);
     assert!(t.host.mirror(start).unwrap());
     crate::descriptor::create_srv(std::ptr::null(), active as _, &srv, start + 32);
     assert!(t.host.mirror(start + 32).unwrap());
+    crate::descriptor::create_srv(std::ptr::null(), fresh as _, &srv, start + 64);
+    assert!(t.host.mirror(start + 64).unwrap());
 
-    // `warm` was used recently (`serial - used < COLD_HEAP_IDLE`), but its last_named_epoch is
-    // retired and `live > limit`, so `keep_to_budget` must fall back to `warm_heap` to avoid OOM.
     t.gpu_epoch = 2;
     t.retired_epoch = 2;
     t.budget.serial = 50;
     t.textures.get_mut(&active).unwrap().last_named_epoch = 2;
     t.textures.get_mut(&warm).unwrap().last_named_epoch = 1;
-    t.textures.get_mut(&warm).unwrap().used = 40;
+    t.textures.get_mut(&warm).unwrap().used = 30;
+    t.textures.get_mut(&fresh).unwrap().last_named_epoch = 1;
+    t.textures.get_mut(&fresh).unwrap().used = 45;
 
-    t.set_texture_budget(t.textures[&active].host_bytes);
+    t.set_texture_budget(t.textures[&active].host_bytes + t.textures[&fresh].host_bytes);
     t.keep_to_budget();
     assert!(!t.host.knows(warm), "warm retired heap-shown texture is evicted when over hard limit");
+    assert!(t.host.knows(fresh), "freshly-used ring-buffer texture is spared");
     assert!(t.host.knows(active), "active heap-shown texture stays resident");
     assert!(t.budget.live <= t.budget.limit);
 }
