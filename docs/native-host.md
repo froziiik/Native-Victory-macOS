@@ -2617,3 +2617,5 @@ Whether this was the bunk bed's shards is not proven: two headless runs with the
 pass trace at the 9th world present, one with `VICTORY_DEBUG_PS=id`) showed no shards in their
 G-buffer, and no "with a gap" view, but each run's camera showed another scene (a character close
 up, a garden wall), not the cell.
+
+* A windowed run's frame work, measured (`--seconds 140`, the default build; the log's `draws so far` timestamps against their frame numbers): 12.7 fps overall, the median gap between samples 82 ms, p10 48 ms, p90 116 ms — no multi-second stall, so boot's dstorage polling settles and the frame work is steady. The same build's `VICTORY_FRAME_DUMP=45,/tmp/vic-frame-45s.ppm` saved a real 1920x1080 present (frame 408, three pipelines alive), all black; whether that present-path frame ever holds content on this line is the next thing a dump at a later second tells.
