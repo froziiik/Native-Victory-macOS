@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -24,6 +24,93 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+const TWENTIETH: Duration = Duration::from_micros(8_333);
+
+/// Frame-rate cap mode for `WaitFrameEventX` pacing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpsCap {
+    /// Follow the title's `SetFrameIntervalX` pacing (default 60 Hz).
+    Title,
+    /// Cap pacing at 60 FPS (16.667 ms).
+    Fps60,
+    /// Cap pacing at 120 FPS (8.333 ms).
+    Fps120,
+    /// Disable `WaitFrameEventX` pacing sleeps.
+    Uncapped,
+}
+
+impl FpsCap {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Title),
+            2 => Some(Self::Fps60),
+            3 => Some(Self::Fps120),
+            4 => Some(Self::Uncapped),
+            _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Title => 1,
+            Self::Fps60 => 2,
+            Self::Fps120 => 3,
+            Self::Uncapped => 4,
+        }
+    }
+
+    fn interval(self) -> Option<Duration> {
+        match self {
+            Self::Title | Self::Uncapped => None,
+            Self::Fps60 => Some(SIXTIETH),
+            Self::Fps120 => Some(TWENTIETH),
+        }
+    }
+
+    /// Short label for the window title HUD.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "cap=title",
+            Self::Fps60 => "cap=60",
+            Self::Fps120 => "cap=120",
+            Self::Uncapped => "uncapped",
+        }
+    }
+}
+
+static CAP: AtomicU8 = AtomicU8::new(0);
+
+fn cap_from_env() -> FpsCap {
+    if let Ok(val) = std::env::var("VICTORY_FPS_CAP") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "60" => return FpsCap::Fps60,
+            "120" => return FpsCap::Fps120,
+            "uncapped" | "0" | "off" | "none" => return FpsCap::Uncapped,
+            _ => {}
+        }
+    }
+    if crate::switch::on("VICTORY_UNCAP_FPS") {
+        FpsCap::Uncapped
+    } else {
+        FpsCap::Title
+    }
+}
+
+/// Overrides the frame-rate cap (typically from the `--fps-cap` CLI flag).
+pub fn set_fps_cap(cap: FpsCap) {
+    CAP.store(cap.to_u8(), Ordering::Relaxed);
+}
+
+/// Returns the active frame-rate cap, resolving from `VICTORY_FPS_CAP` /
+/// `VICTORY_UNCAP_FPS` if not explicitly set.
+pub fn fps_cap() -> FpsCap {
+    if let Some(cap) = FpsCap::from_u8(CAP.load(Ordering::Relaxed)) {
+        return cap;
+    }
+    let resolved = cap_from_env();
+    let _ = CAP.compare_exchange(0, resolved.to_u8(), Ordering::Relaxed, Ordering::Relaxed);
+    FpsCap::from_u8(CAP.load(Ordering::Relaxed)).unwrap_or(resolved)
+}
 
 struct Clock {
     start: Instant,
@@ -103,18 +190,12 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// the frame thread, run perf3). A wait that
 /// comes within `limit` takes the tick here, under the clock's lock, so two
 /// threads waiting for one kind never take the same tick.
-/// Whether `VICTORY_UNCAP_FPS=1` disables `WaitFrameEventX` pacing sleeps.
-fn uncapped() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_UNCAP_FPS"))
-}
-
 fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
-    next_tick_with(kind, limit, uncapped())
+    next_tick_with(kind, limit, fps_cap())
 }
 
-fn next_tick_with(kind: u32, limit: Duration, uncap: bool) -> (u64, Duration) {
-    if uncap {
+fn next_tick_with(kind: u32, limit: Duration, cap: FpsCap) -> (u64, Duration) {
+    if cap == FpsCap::Uncapped {
         let tick = last(kind).fetch_add(1, Ordering::Relaxed) + 1;
         return (tick, Duration::ZERO);
     }
@@ -125,7 +206,7 @@ fn next_tick_with(kind: u32, limit: Duration, uncap: bool) -> (u64, Duration) {
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = cap.interval().unwrap_or(c.interval).as_nanos().max(1);
     let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
     let wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
@@ -385,11 +466,26 @@ mod tests {
         let _serial = exclusive();
         const FLIP: u32 = 2;
         let base = last(FLIP).load(Ordering::Relaxed);
-        let (t1, w1) = next_tick_with(FLIP, Duration::from_secs(10), true);
-        let (t2, w2) = next_tick_with(FLIP, Duration::from_secs(10), true);
+        let (t1, w1) = next_tick_with(FLIP, Duration::from_secs(10), FpsCap::Uncapped);
+        let (t2, w2) = next_tick_with(FLIP, Duration::from_secs(10), FpsCap::Uncapped);
         assert_eq!(t1, base + 1);
         assert_eq!(t2, base + 2);
         assert_eq!(w1, Duration::ZERO);
         assert_eq!(w2, Duration::ZERO);
+    }
+
+    #[test]
+    fn explicit_fps_cap_overrides_title_interval_and_labels() {
+        let _serial = exclusive();
+        const FLIP: u32 = 2;
+        let null = std::ptr::null();
+        // Title asks for 1 s ticks; explicit 120 FPS cap still paces at ~8.3 ms.
+        assert_eq!(set_interval(null, null, 1_000_000, 1, 0), S_OK);
+        let (_, wait_120) = next_tick_with(FLIP, Duration::from_secs(10), FpsCap::Fps120);
+        assert!(wait_120 <= Duration::from_millis(10), "{wait_120:?}");
+        assert_eq!(FpsCap::Fps60.label(), "cap=60");
+        assert_eq!(FpsCap::Fps120.label(), "cap=120");
+        assert_eq!(FpsCap::Uncapped.label(), "uncapped");
+        assert_eq!(FpsCap::Title.label(), "cap=title");
     }
 }

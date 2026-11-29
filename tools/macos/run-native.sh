@@ -1,19 +1,31 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] <game folder or .exe>
+# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--fps-cap 60|120|uncapped] <game folder or .exe>
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
+#   --fps-cap CAP         frame rate cap: 60, 120, or uncapped (default: title pacing, or VICTORY_FPS_CAP / VICTORY_UNCAP_FPS)
 # Extra VICTORY_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
 
 headless=()
+fps_cap=()
 seconds=0
 console=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --headless) headless=(--headless); shift ;;
+    --fps-cap)
+      case "${2:-}" in
+        60|120|uncapped) fps_cap=(--fps-cap "$2"); shift 2 ;;
+        *) echo "--fps-cap requires 60, 120, or uncapped" >&2; exit 2 ;;
+      esac ;;
+    --fps-cap=*)
+      case "${1#--fps-cap=}" in
+        60|120|uncapped) fps_cap=(--fps-cap "${1#--fps-cap=}"); shift ;;
+        *) echo "--fps-cap requires 60, 120, or uncapped" >&2; exit 2 ;;
+      esac ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
       seconds="$2"; shift 2 ;;
@@ -101,7 +113,7 @@ export VICTORY_KEYS="${VICTORY_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -s
 echo "Running $exe (console=$console)"
 echo "Log: $log"
 
-"$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
+"$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} ${fps_cap[@]+"${fps_cap[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
 pid=$!
 timer=""
 if (( decimal_seconds > 0 )); then

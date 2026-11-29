@@ -71,10 +71,11 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
-/// Formats the window HUD title (`VIctory-macOS | Series S | 60.0 FPS (16.7 ms) | <commit>`).
+/// Formats the window HUD title (`VIctory-macOS | Series S | 60.0 FPS (16.7 ms) cap=60 | <commit>`).
 fn window_title(
     console: victory_hle::console::Console,
     perf: Option<(f64, f64)>,
+    cap: victory_gpu::frame::FpsCap,
     commit: &str,
 ) -> String {
     let model = match console {
@@ -85,9 +86,93 @@ fn window_title(
         Some((fps, ms)) => format!("{fps:.1} FPS ({ms:.1} ms)"),
         None => "-- FPS (-- ms)".to_string(),
     };
+    let cap = cap.label();
     match commit {
-        "" | "unknown" => format!("VIctory-macOS | {model} | {perf}"),
-        short => format!("VIctory-macOS | {model} | {perf} | {short}"),
+        "" | "unknown" => format!("VIctory-macOS | {model} | {perf} {cap}"),
+        short => format!("VIctory-macOS | {model} | {perf} {cap} | {short}"),
+    }
+}
+
+/// Renders the VIctory-macOS Dock icon into an `NSImage` (512x512) using the
+/// vector `VI` mark on a rounded macOS icon tile.
+unsafe fn dock_icon() -> Retained<AnyObject> {
+    const CANVAS: f64 = 512.0;
+    const TILE_INSET: f64 = 50.0;
+    const TILE_RADIUS: f64 = 92.0;
+    const ART_SIZE: f64 = 310.0;
+    const ART_ORIGIN: f64 = (CANVAS - ART_SIZE) / 2.0;
+    const SVG_EXTENT: f64 = 50.0;
+    const STROKE_WIDTH: f64 = 2.0 * (ART_SIZE / SVG_EXTENT);
+    const V_POINTS: [(f64, f64); 6] = [
+        (1.102, 8.0),
+        (14.925, 8.0),
+        (18.717, 16.757),
+        (22.632, 8.0),
+        (36.332, 8.0),
+        (18.717, 44.0),
+    ];
+
+    let pt = |x: f64, y: f64| {
+        NSPoint::new(
+            ART_ORIGIN + (x / SVG_EXTENT) * ART_SIZE,
+            ART_ORIGIN + ((SVG_EXTENT - y) / SVG_EXTENT) * ART_SIZE,
+        )
+    };
+
+    // SAFETY: AppKit `NSImage`, `NSBezierPath`, and `NSColor` calls on a newly
+    // allocated image while focus is locked.
+    unsafe {
+        let image: Retained<AnyObject> = msg_send![
+            msg_send![class!(NSImage), alloc],
+            initWithSize: NSSize::new(CANVAS, CANVAS)
+        ];
+        let _: () = msg_send![&*image, lockFocus];
+
+        let tile_rect = NSRect::new(
+            NSPoint::new(TILE_INSET, TILE_INSET),
+            NSSize::new(CANVAS - 2.0 * TILE_INSET, CANVAS - 2.0 * TILE_INSET),
+        );
+        let tile: *mut AnyObject = msg_send![
+            class!(NSBezierPath),
+            bezierPathWithRoundedRect: tile_rect,
+            xRadius: TILE_RADIUS,
+            yRadius: TILE_RADIUS
+        ];
+        let white: *mut AnyObject = msg_send![class!(NSColor), whiteColor];
+        let _: () = msg_send![white, setFill];
+        let _: () = msg_send![tile, fill];
+
+        let border: *mut AnyObject = msg_send![class!(NSColor), colorWithWhite: 0.0f64, alpha: 0.12f64];
+        let _: () = msg_send![border, setStroke];
+        let _: () = msg_send![tile, setLineWidth: 2.0f64];
+        let _: () = msg_send![tile, stroke];
+
+        let black: *mut AnyObject = msg_send![class!(NSColor), blackColor];
+        let _: () = msg_send![black, setStroke];
+
+        let v_path: *mut AnyObject = msg_send![class!(NSBezierPath), bezierPath];
+        let _: () = msg_send![v_path, moveToPoint: pt(V_POINTS[0].0, V_POINTS[0].1)];
+        for &(x, y) in &V_POINTS[1..] {
+            let _: () = msg_send![v_path, lineToPoint: pt(x, y)];
+        }
+        let _: () = msg_send![v_path, closePath];
+        let _: () = msg_send![v_path, setLineWidth: STROKE_WIDTH];
+        let _: () = msg_send![v_path, setLineCapStyle: 1usize]; // NSLineCapStyleRound
+        let _: () = msg_send![v_path, setLineJoinStyle: 1usize]; // NSLineJoinStyleRound
+        let _: () = msg_send![v_path, stroke];
+
+        let i_rect = NSRect::new(
+            pt(36.0, 44.0),
+            NSSize::new((13.0 / SVG_EXTENT) * ART_SIZE, (36.0 / SVG_EXTENT) * ART_SIZE),
+        );
+        let i_path: *mut AnyObject = msg_send![class!(NSBezierPath), bezierPathWithRect: i_rect];
+        let _: () = msg_send![i_path, setLineWidth: STROKE_WIDTH];
+        let _: () = msg_send![i_path, setLineCapStyle: 1usize];
+        let _: () = msg_send![i_path, setLineJoinStyle: 1usize];
+        let _: () = msg_send![i_path, stroke];
+
+        let _: () = msg_send![&*image, unlockFocus];
+        image
     }
 }
 
@@ -98,6 +183,8 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         anyhow::ensure!(!app.is_null(), "no NSApplication");
         let _: Bool = msg_send![app, setActivationPolicy: 0isize]; // regular: a Dock icon and menu
+        let icon = dock_icon();
+        let _: () = msg_send![app, setApplicationIconImage: &*icon];
         let menubar: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
         let _: () = msg_send![&*menubar, addItem: &*item];
@@ -124,7 +211,12 @@ unsafe fn open(layer: *mut std::ffi::c_void) -> Result<Retained<AnyObject>> {
             backing: 2usize,
             defer: Bool::NO
         ];
-        let title = window_title(victory_hle::console::current(), None, env!("VICTORY_GIT_COMMIT"));
+        let title = window_title(
+            victory_hle::console::current(),
+            None,
+            victory_gpu::frame::fps_cap(),
+            env!("VICTORY_GIT_COMMIT"),
+        );
         let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
         // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen
         // Spaces so macOS Game Mode engages when the bundled host enters full screen (#533).
@@ -434,9 +526,10 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
     let console = victory_hle::console::current();
     let commit = env!("VICTORY_GIT_COMMIT");
+    let cap = victory_gpu::frame::fps_cap();
     let mut last_sample = std::time::Instant::now();
     let mut last_frames = victory_gpu::presented_frames();
-    let mut last_title = window_title(console, None, commit);
+    let mut last_title = window_title(console, None, cap, commit);
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -477,7 +570,7 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                     };
                     last_sample = now;
                     last_frames = frames;
-                    let title = window_title(console, perf, commit);
+                    let title = window_title(console, perf, cap, commit);
                     if title != last_title {
                         let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
                         last_title = title;
@@ -680,18 +773,35 @@ mod tests {
 
     #[test]
     fn window_title_includes_console_model_and_build_commit() {
+        use victory_gpu::frame::FpsCap;
         use victory_hle::console::Console;
         assert_eq!(
-            window_title(Console::SeriesS, None, "41d6563"),
-            "VIctory-macOS | Series S | -- FPS (-- ms) | 41d6563"
+            window_title(Console::SeriesS, None, FpsCap::Fps60, "41d6563"),
+            "VIctory-macOS | Series S | -- FPS (-- ms) cap=60 | 41d6563"
         );
         assert_eq!(
-            window_title(Console::SeriesX, Some((60.0, 16.6667)), "41d6563"),
-            "VIctory-macOS | Series X | 60.0 FPS (16.7 ms) | 41d6563"
+            window_title(Console::SeriesX, Some((60.0, 16.6667)), FpsCap::Fps120, "41d6563"),
+            "VIctory-macOS | Series X | 60.0 FPS (16.7 ms) cap=120 | 41d6563"
         );
         assert_eq!(
-            window_title(Console::SeriesS, None, "unknown"),
-            "VIctory-macOS | Series S | -- FPS (-- ms)"
+            window_title(Console::SeriesS, None, FpsCap::Uncapped, "unknown"),
+            "VIctory-macOS | Series S | -- FPS (-- ms) uncapped"
         );
+    }
+
+    #[test]
+    fn dock_icon_renders_non_empty_image() {
+        super::autoreleasepool(|_| {
+            // SAFETY: AppKit `NSImage` drawing and `TIFFRepresentation` query.
+            unsafe {
+                let icon = super::dock_icon();
+                let size: NSSize = msg_send![&*icon, size];
+                assert_eq!((size.width, size.height), (512.0, 512.0));
+                let tiff: *mut AnyObject = msg_send![&*icon, TIFFRepresentation];
+                assert!(!tiff.is_null());
+                let len: usize = msg_send![tiff, length];
+                assert!(len > 0);
+            }
+        });
     }
 }

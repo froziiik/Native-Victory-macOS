@@ -121,7 +121,7 @@ Point it at the folder that holds `game_scarlett_master.exe`. A window opens; af
 
 **Controllers.** An Xbox pad, a PS4 DualShock 4 or a PS5 DualSense connected to the Mac (USB, or Bluetooth through System Settings → Bluetooth; on a DualShock 4 hold Share and PS until the light bar flashes to pair) drives the gamepad while the window is in front. The keyboard still works alongside it. On a PlayStation pad Cross, Circle, Square and Triangle are A, B, X and Y, Options is Menu, and Share or a touchpad click is View. With several controllers connected, the one you used last wins. The run log names the controller it picked (`controller: drives the pad`); if it says none, check that macOS sees the controller in System Settings → Game Controllers.
 
-Add `--headless` to run without a window, or `--seconds 60` to stop after a minute.
+Add `--headless` to run without a window, `--seconds 60` to stop after a minute, or `--fps-cap 60|120|uncapped` to set the frame-rate cap (shown in the window title alongside live FPS and frametime).
 
 **3. Tell us what happened.** Open a [Tester report](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/new?template=tester-report.yml) and attach the log. `tools/macos/tester-report.sh` does the work for you: it writes a copy of the newest log with your home folder, user name and Mac's name replaced, gzips it into `~/victory-reports/`, and prints the report text with your Mac, commit and a run summary filled in. Only those exact names are replaced: other paths, such as an external disk named after you (`/Volumes/Alex SSD`), are not changed, so read the file before you attach it. It never uploads anything; you paste the text and attach the `.gz` file yourself. Reports from different Macs (M1 to M5, 8 GB to 128 GB) are very useful.
 
@@ -156,3 +156,5 @@ Not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microso
 ## Credits
 
 Native VIctory for macOS builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and on [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and its contributors. Their full history is kept in this repository. Licensed under the [GPL-3.0](LICENSE).
+
+The macOS Dock icon is based on an icon by [Icons8](https://icons8.com).
