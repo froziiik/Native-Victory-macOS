@@ -183,4 +183,15 @@ row '^ended +time limit +fatal signal 11 \(code 1\) at 0x7ff8deadbeef +changed$'
 /bin/bash "$script" --compare "$dir/before.log" > "$dir/out" 2>&1 && fail "one log accepted"
 has 'usage:'
 
+cat > "$dir/world.log" <<'LOG'
+2026-01-02T00:00:01.000000Z INFO victory_gpu::native::glue: the world's first frame frame=100 draws=900
+2026-01-02T00:00:01.000000Z INFO victory_gpu::native::glue: native world present frame=100 draws=900
+2026-01-02T00:00:01.040000Z INFO victory_gpu::native::glue: native world present frame=101 draws=700
+2026-01-02T00:00:01.080000Z INFO victory_gpu::native::glue: native world present frame=102 draws=800
+LOG
+/bin/bash "$script" "$dir/world.log" > "$dir/out"
+has 'in-world: 3 presents in 0.1s, 25.00 fps'
+/bin/bash "$script" --compare "$dir/before.log" "$dir/world.log" > "$dir/out"
+row '^in-world fps +- +25\.00 +changed$'
+
 echo "run-summary compare ok"

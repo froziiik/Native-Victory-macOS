@@ -109,6 +109,10 @@ function tomsec(v,   n) {
   if (line ~ /^# exit code /) exitcode = $4
   if (line ~ /^# stopped by --seconds/) timedout = 1
   if (line ~ /the world.s first frame/ && world == "" && match(line, /frame=[0-9]+/)) world = substr(line, RSTART + 6, RLENGTH - 6)
+  if (ts != "" && line ~ /native world present/) {
+    if (world_presents++ == 0) world_start = t
+    world_end = t
+  }
   if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
   else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
 }
@@ -137,6 +141,7 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
     emit("row", "fps last", sprintf("%.1f", v))
   } else { emit("row", "fps median", "-"); emit("row", "fps last", "-") }
   emit("row", "first world frame", world == "" ? "-" : world)
+  if (world_end > world_start) emit("row", "in-world fps", sprintf("%.2f", (world_presents - 1) / (world_end - world_start)))
   emit("row", "first binds", nbind + 0)
   emit("row", "prewarm shaders", pre_n + 0)
   emit("row", "prewarm DXIL MB", pre_mb + 0)
@@ -162,6 +167,7 @@ END {
 
   printf "== %s\n", file
   printf "lines %d, log span %.1fs, last frame %d\n\n", nlines, tlast - t0, curframe
+  if (world_end > world_start) printf "in-world: %d presents in %.1fs, %.2f fps\n\n", world_presents, world_end - world_start, (world_presents - 1) / (world_end - world_start)
 
   print "-- frame rate (per frame block)"
   if (n < 2) print "  (fewer than two frame counters)"
