@@ -103,7 +103,21 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// the frame thread, run perf3). A wait that
 /// comes within `limit` takes the tick here, under the clock's lock, so two
 /// threads waiting for one kind never take the same tick.
+/// Whether `VICTORY_UNCAP_FPS=1` disables `WaitFrameEventX` pacing sleeps.
+fn uncapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UNCAP_FPS"))
+}
+
 fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
+    next_tick_with(kind, limit, uncapped())
+}
+
+fn next_tick_with(kind: u32, limit: Duration, uncap: bool) -> (u64, Duration) {
+    if uncap {
+        let tick = last(kind).fetch_add(1, Ordering::Relaxed) + 1;
+        return (tick, Duration::ZERO);
+    }
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -139,10 +153,14 @@ pub(crate) extern "system" fn wait(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -360,5 +378,18 @@ mod tests {
         assert!(second > first, "{second} after {first}");
         next_tick(VBLANK, Duration::ZERO);
         assert_eq!(last(VBLANK).load(Ordering::Relaxed), second);
+    }
+
+    #[test]
+    fn uncapped_next_tick_advances_immediately_without_waiting() {
+        let _serial = exclusive();
+        const FLIP: u32 = 2;
+        let base = last(FLIP).load(Ordering::Relaxed);
+        let (t1, w1) = next_tick_with(FLIP, Duration::from_secs(10), true);
+        let (t2, w2) = next_tick_with(FLIP, Duration::from_secs(10), true);
+        assert_eq!(t1, base + 1);
+        assert_eq!(t2, base + 2);
+        assert_eq!(w1, Duration::ZERO);
+        assert_eq!(w2, Duration::ZERO);
     }
 }
