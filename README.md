@@ -13,6 +13,9 @@ No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own 
 </p>
 
 > [!NOTE]
+>
+> **Discontinued, development continues in private repo**
+> 
 > **About this fork (`froziiik/Native-Victory-macOS`)**
 >
 > This fork is focused on getting the native macOS port running reliably and smoothly on **16 GB (and lower) Apple Silicon Macs**, built on top of [`AnastasisKon/Native-Victory-macOS`](https://github.com/AnastasisKon/Native-Victory-macOS) (carrying forward the public [`LakshanSivakumar/Native-Victory-macOS`](https://github.com/LakshanSivakumar/Native-Victory-macOS) codebase under GPL-3.0).
