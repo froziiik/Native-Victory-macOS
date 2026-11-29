@@ -13,12 +13,17 @@ No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own 
 </p>
 
 > [!NOTE]
-> **Development is moving to a private repository (28 November 2026).** I am continuing the port with a small group of collaborators, with tasks handed out from one place so we stop overlapping. This public repository stays up as it is, but new work will not land here for now. **If you want to take part, message me on Discord: `nethergamer`.** You are free to fork this repository and carry the current progress forward in your own fork, under the same GPL-3.0 licence. Details: [#578](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/578). Thank you to everyone who sent pull requests, sweeps and test runs: your work is in the code and you are welcome to join.
+> **About this fork (`froziiik/Native-Victory-macOS`)**
+>
+> This fork is focused on getting the native macOS port running reliably and smoothly on **16 GB (and lower) Apple Silicon Macs**, built on top of [`AnastasisKon/Native-Victory-macOS`](https://github.com/AnastasisKon/Native-Victory-macOS) (carrying forward the public [`LakshanSivakumar/Native-Victory-macOS`](https://github.com/LakshanSivakumar/Native-Victory-macOS) codebase under GPL-3.0).
+>
+> ### What this fork adds
+> - **16 GB GPU memory & OOM mitigation:** Retired-epoch eviction of covered placed textures, cross-VA physical pool overlap detection & alias deduplication, unmapped leading mip trimming with in-place upgrade, and accurate host-byte texture budgeting (`VICTORY_METAL_TEXTURE_BUDGET_MB`).
+> - **Submission & CPU overhead reductions:** Batched `MTLResidencySet` removals, batched alias-cache pruning, merged overlapping descriptor-table scans, deduplicated `remirror_tables` per execute, same-allocation heap-write fast paths, and reduced `TITLE` lock contention.
+> - **Window HUD & benchmarking switches:** Live `VIctory-macOS | <console> | <FPS (ms)> | <commit>` window title bar, `VICTORY_UNCAP_FPS=1` to bypass `WaitFrameEventX` pacing, `VICTORY_DISPLAY_MODE=<W>x<H>` for DXGI mode testing, and `VICTORY_TRACE_WORLD_FPS=1` with `run-summary.sh` in-world FPS reporting.
 
 > [!IMPORTANT]
 > **Not playable yet, but it gets as far as the story.** The game boots natively on a Mac, plays its boot movie, and shows the start screen and every setup screen on Metal at about 30 fps, with sound, keyboard and controllers. Then it loads story mode and runs into the prologue's world: the prologue crash is fixed, and on our test Mac the game keeps running with the dialogue playing. The world is not watchable yet: it now reaches the window as a real picture, but far too dark, with broken pieces of geometry, at about 1 frame per second. Lighting and speed are what everyone is working on now: see [#15](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/15). **No game files are included here, ever.** You need your own legally obtained copy of the game.
-
-📸 **[See the latest screenshots](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/5)** (the game's start screen and setup menus, rendered natively on Metal).
 
 ## Why a native port?
 
