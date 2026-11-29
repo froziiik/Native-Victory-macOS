@@ -3123,3 +3123,58 @@ fn cold_retired_heap_shown_texture_is_evicted_under_budget_and_realized_again() 
 
     assert!(t.realize(cold), "evicted cold texture can be realized again");
 }
+
+#[test]
+fn names_wanted_matches_keep_to_budget_serial_boundary() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let k1 = budget_texture(&mut t, &pool, 0, 0, 0x41);
+    let k2 = budget_texture(&mut t, &pool, 0x4000, 0, 0x42);
+    t.sync_textures();
+    let limit = t.textures[&k1].host_bytes;
+    t.set_texture_budget(limit);
+    // Just above `limit` (not >10% over, so only the `next_check` boundary matters).
+    t.budget.live = limit + 1;
+    t.budget.serial = 9;
+    t.budget.next_check = 11;
+    assert!(!t.names_wanted(), "check is not due at serial 10");
+
+    t.budget.next_check = 10;
+    assert!(
+        t.names_wanted(),
+        "names_wanted must be true when serial + 1 == next_check so keep_named runs before keep_to_budget"
+    );
+    let _ = k2;
+}
+
+#[test]
+fn warm_retired_heap_shown_texture_is_evicted_when_over_budget_limit() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let warm = budget_texture(&mut t, &pool, 0, 0, 0x51);
+    let active = budget_texture(&mut t, &pool, 0x4000, 0, 0x52);
+    t.sync_textures();
+
+    let records = [0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let _heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), warm as _, &srv, start);
+    assert!(t.host.mirror(start).unwrap());
+    crate::descriptor::create_srv(std::ptr::null(), active as _, &srv, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+
+    // `warm` was used recently (`serial - used < COLD_HEAP_IDLE`), but its last_named_epoch is
+    // retired and `live > limit`, so `keep_to_budget` must fall back to `warm_heap` to avoid OOM.
+    t.gpu_epoch = 2;
+    t.retired_epoch = 2;
+    t.budget.serial = 50;
+    t.textures.get_mut(&active).unwrap().last_named_epoch = 2;
+    t.textures.get_mut(&warm).unwrap().last_named_epoch = 1;
+    t.textures.get_mut(&warm).unwrap().used = 40;
+
+    t.set_texture_budget(t.textures[&active].host_bytes);
+    t.keep_to_budget();
+    assert!(!t.host.knows(warm), "warm retired heap-shown texture is evicted when over hard limit");
+    assert!(t.host.knows(active), "active heap-shown texture stays resident");
+    assert!(t.budget.live <= t.budget.limit);
+}

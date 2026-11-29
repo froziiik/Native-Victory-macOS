@@ -983,7 +983,7 @@ pub struct Tracked<B: ResourceBackend> {
     gpu_written: bool,
     /// The submission ([`Budget::serial`]) it was last named or shown at: the texture budget gives
     /// up the least recently used first.
-    used: u64,
+    pub(super) used: u64,
     /// Leading title mip levels omitted from [`Self::texture`].
     dropped: usize,
     /// Approximate host Metal allocation size in bytes (accounts for dropped/trimmed mips).
@@ -2730,7 +2730,7 @@ pub struct Budget {
     pub(super) serial: u64,
     /// The next submission a check over budget looks for textures to give up (a check that found
     /// too few waits [`RECHECK`] submissions: what entries show changes as the title rewrites them).
-    next_check: u64,
+    pub(super) next_check: u64,
     /// When the trace last logged.
     logged: Option<std::time::Instant>,
     /// Resources the tables of submissions being made (and of their held work) name, with how many
@@ -2855,12 +2855,16 @@ impl<B: PresentBackend> Title<B> {
     /// (`glue::submit` runs one submission at a time, so none goes over budget in between), unless
     /// the trace logs at this submission, so its figures match a run with the budget on.
     #[must_use = "the names stay kept until handed to `let_named_go`"]
+    /// Whether a budget check at `serial` should run.
+    fn budget_check_due(&self, serial: u64) -> bool {
+        self.budget.limit > 0 && self.budget.live > self.budget.limit && serial >= self.budget.next_check
+    }
+
     /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
     /// trace due. Checked before the lists' snapshots are taken for it.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0
-            && self.budget.live > self.budget.limit
-            && self.budget.serial >= self.budget.next_check;
+        // `keep_to_budget` advances `serial` by 1 before checking `budget_check_due(serial)`.
+        let over = self.budget_check_due(self.budget.serial.saturating_add(1));
         over || self.host.any_evicted() || self.budget.trace_due()
     }
 
@@ -2924,7 +2928,7 @@ impl<B: PresentBackend> Title<B> {
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
         let over = self.budget.live.saturating_sub(self.budget.limit);
-        let check = self.budget.limit > 0 && over > 0 && serial >= self.budget.next_check;
+        let check = self.budget_check_due(serial);
         if !check && !trace {
             return;
         }
@@ -2932,7 +2936,8 @@ impl<B: PresentBackend> Title<B> {
             self.retire_gpu_epochs();
         }
         const COLD_HEAP_IDLE: u64 = 128;
-        let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
+        let (mut candidates, mut cold_heap, mut warm_heap, mut shown) =
+            (Vec::new(), Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
             let t = &self.textures[&key];
@@ -2948,9 +2953,12 @@ impl<B: PresentBackend> Title<B> {
                     && Rc::strong_count(&t.texture) <= 2
                     && self.retired_epoch > 0
                     && t.last_named_epoch < self.retired_epoch
-                    && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
                 {
-                    cold_heap.push((key, t.host_bytes, t.used));
+                    if serial.saturating_sub(t.used) >= COLD_HEAP_IDLE {
+                        cold_heap.push((key, t.host_bytes, t.used));
+                    } else {
+                        warm_heap.push((key, t.host_bytes, t.used));
+                    }
                 }
             }
         }
@@ -2959,12 +2967,20 @@ impl<B: PresentBackend> Title<B> {
             let low_water = self.budget.limit * 9 / 10;
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
-            let freed_unshown: u64 = to_evict
+            let mut freed: u64 = to_evict
                 .iter()
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
                 .sum();
-            if freed_unshown < target_free && !cold_heap.is_empty() {
-                to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
+            if freed < target_free && !cold_heap.is_empty() {
+                let extra = choose_evictions(cold_heap, target_free - freed);
+                freed += extra
+                    .iter()
+                    .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
+                    .sum::<u64>();
+                to_evict.extend(extra);
+            }
+            if freed < over && !warm_heap.is_empty() {
+                to_evict.extend(choose_evictions(warm_heap, over - freed));
             }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
@@ -2977,7 +2993,9 @@ impl<B: PresentBackend> Title<B> {
                 BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
-            self.budget.next_check = serial + RECHECK;
+            if self.budget.live > self.budget.limit {
+                self.budget.next_check = serial + RECHECK;
+            }
         }
         if trace {
             self.budget.logged = Some(std::time::Instant::now());
